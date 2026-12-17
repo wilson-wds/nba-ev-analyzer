@@ -1,0 +1,18 @@
+{
+  "name": "NBA 即時比分與運彩期望值分析儀",
+  "short_name": "NBA運彩EV",
+  "description": "全繁中 NBA 即時比分、國際莊家賠率自動 EV% 與 1/4 凱利分析工具",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#121212",
+  "theme_color": "#121212",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

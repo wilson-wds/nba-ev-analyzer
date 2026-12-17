@@ -1,0 +1,1751 @@
+"""CustomTkinter 桌面主視窗 v2.0（全繁體中文、即時記分板、多莊家賠率自動 EV 比價與全影響因子）。
+
+核心防呆與穩定性設計：
+1. 所有網路抓取（主賽程、自動刷新、單場進階數據）皆於 daemon 背景執行緒執行，
+   並透過 queue.Queue 由主執行緒安全輪詢更新畫面，100% 避免跨執行緒 Tkinter 閃退。
+2. 所有隊名、狀態、盤口與傷病狀態全面呈現繁體中文。
+3. 支援即時與最終比分、各節比分表、每 60 秒自動刷新開關。
+4. 自動套用抓到的真實博彩公司讓分盤與小數賠率算出期望值（EV%），並支援設定 The Odds API Key 啟用 Bet365 / Pinnacle 等多莊家比價。
+"""
+
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import tkinter as tk
+from datetime import datetime, timedelta, timezone
+from tkinter import messagebox
+from typing import Any
+
+import customtkinter as ctk
+
+import config
+from database import DatabaseManager
+from engine.predictor import (
+    BookmakerEvaluation,
+    PredictionResult,
+    estimate_injury_suggestion,
+    evaluate_bookmakers,
+    evaluate_from_game_dict,
+)
+from scrapers.nba_fetcher import FetchResult, NBAFetcher, localize_game_dict
+
+logger = logging.getLogger(__name__)
+
+FONT_FAMILY = "Microsoft JhengHei UI"
+TW_TZ = timezone(timedelta(hours=config.TAIWAN_UTC_OFFSET_HOURS))
+
+
+class NBAAnalyzerApp(ctk.CTk):
+    """NBA 即時比分、全因子賽前數據與多莊家運彩期望值分析桌面主視窗。"""
+
+    def __init__(
+        self,
+        db: DatabaseManager | None = None,
+        fetcher: NBAFetcher | None = None,
+        *,
+        auto_fetch_on_start: bool = True,
+    ) -> None:
+        super().__init__()
+
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("dark-blue")
+
+        self.db = db or DatabaseManager()
+        self.fetcher = fetcher or NBAFetcher(db=self.db)
+
+        self.games: list[dict[str, Any]] = []
+        self.selected_game: dict[str, Any] | None = None
+        self._game_buttons: dict[str, ctk.CTkButton] = {}
+        self._detail_cache: dict[str, dict[str, Any]] = {}
+        self._is_fetching: bool = False
+        self._last_fetch_date: str | None = None
+        self._last_fetch_demo: bool = False
+        self._active_bookmaker_name: str = ""
+        self._active_bookmaker_raw: dict[str, Any] | None = None
+
+        self._fetch_queue: queue.Queue[FetchResult] = queue.Queue()
+        self._detail_queue: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
+        self._auto_refresh_job: str | None = None
+
+        # 主視窗屬性
+        self.title(f"{config.APP_TITLE} v{config.APP_VERSION}")
+        self.geometry("1320x840")
+        self.minsize(1100, 720)
+        self.configure(fg_color=config.COLORS["bg_main"])
+
+        self.report_callback_exception = self._handle_tk_exception  # type: ignore[assignment]
+
+        # 狀態變數
+        self.home_b2b_var = tk.BooleanVar(value=False)
+        self.away_b2b_var = tk.BooleanVar(value=False)
+        self.auto_refresh_var = tk.BooleanVar(value=False)
+        self.bet_side_var = tk.StringVar(value="自動找價值方")
+
+        self._build_layout()
+        self._load_initial_cache()
+        self.after(200, self._poll_detail_queue)
+
+        if auto_fetch_on_start:
+            self.after(250, lambda: self.start_fetch_games(date_yyyymmdd=None, use_demo=False))
+
+    # ------------------------------------------------------------------
+    # 主佈局建構
+    # ------------------------------------------------------------------
+    def _build_layout(self) -> None:
+        self.grid_columnconfigure(0, weight=0, minsize=335)
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=0)
+
+        self._build_left_sidebar()
+        self._build_right_workspace()
+        self._build_status_bar()
+
+    def _build_left_sidebar(self) -> None:
+        c = config.COLORS
+        sidebar = ctk.CTkFrame(
+            self,
+            width=335,
+            corner_radius=0,
+            fg_color=c["bg_panel"],
+            border_width=1,
+            border_color=c["border"],
+        )
+        sidebar.grid(row=0, column=0, sticky="nsew")
+        sidebar.grid_propagate(False)
+        sidebar.grid_columnconfigure(0, weight=1)
+        sidebar.grid_rowconfigure(4, weight=1)
+
+        # 標題區
+        header = ctk.CTkFrame(sidebar, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=14, pady=(14, 6))
+
+        ctk.CTkLabel(
+            header,
+            text="NBA 即時運彩分析儀",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=20, weight="bold"),
+            text_color=c["accent_yellow"],
+            anchor="w",
+        ).pack(fill="x")
+
+        ctk.CTkLabel(
+            header,
+            text="即時比分 ｜ 全繁中數據 ｜ 莊家賠率 EV",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+            text_color=c["text_muted"],
+            anchor="w",
+        ).pack(fill="x", pady=(2, 0))
+
+        # 操作按鈕區
+        btn_frame = ctk.CTkFrame(sidebar, fg_color="transparent")
+        btn_frame.grid(row=1, column=0, sticky="ew", padx=14, pady=(4, 6))
+        btn_frame.grid_columnconfigure((0, 1), weight=1)
+
+        self.btn_refresh_today = ctk.CTkButton(
+            btn_frame,
+            text="更新今日即時比分",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
+            fg_color=c["accent_yellow"],
+            hover_color=c["accent_yellow_hover"],
+            text_color=c["text_on_yellow"],
+            height=38,
+            command=lambda: self.start_fetch_games(date_yyyymmdd=None, use_demo=False),
+        )
+        self.btn_refresh_today.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+
+        self.btn_refresh_tomorrow = ctk.CTkButton(
+            btn_frame,
+            text="明日盤口賽程",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            fg_color=c["button_secondary"],
+            hover_color=c["button_secondary_hover"],
+            text_color=c["text_primary"],
+            height=32,
+            command=self._fetch_upcoming_slate,
+        )
+        self.btn_refresh_tomorrow.grid(row=1, column=0, sticky="ew", padx=(0, 3), pady=(0, 6))
+
+        self.btn_demo_mode = ctk.CTkButton(
+            btn_frame,
+            text="模擬模式 (Demo)",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            fg_color=c["button_secondary"],
+            hover_color=c["button_secondary_hover"],
+            text_color=c["accent_yellow"],
+            height=32,
+            command=lambda: self.start_fetch_games(date_yyyymmdd=None, use_demo=True),
+        )
+        self.btn_demo_mode.grid(row=1, column=1, sticky="ew", padx=(3, 0), pady=(0, 6))
+
+        self.btn_odds_settings = ctk.CTkButton(
+            btn_frame,
+            text="多莊家賠率設定 (Bet365 / Pinnacle)",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            fg_color="#262626",
+            hover_color=c["button_secondary_hover"],
+            border_width=1,
+            border_color=c["border"],
+            text_color=c["text_secondary"],
+            height=30,
+            command=self._open_odds_settings_dialog,
+        )
+        self.btn_odds_settings.grid(row=2, column=0, columnspan=2, sticky="ew")
+
+        # 自動刷新開關
+        auto_row = ctk.CTkFrame(sidebar, fg_color="transparent")
+        auto_row.grid(row=2, column=0, sticky="ew", padx=16, pady=(4, 2))
+        self.sw_auto_refresh = ctk.CTkSwitch(
+            auto_row,
+            text="每 60 秒自動刷新即時比分",
+            variable=self.auto_refresh_var,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            text_color=c["text_secondary"],
+            progress_color=c["accent_yellow"],
+            button_color="#FFFFFF",
+            command=self._toggle_auto_refresh,
+        )
+        self.sw_auto_refresh.pack(anchor="w")
+
+        # 賽程數量標題
+        self.lbl_game_count = ctk.CTkLabel(
+            sidebar,
+            text="賽程列表（0 場）",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color=c["text_secondary"],
+            anchor="w",
+        )
+        self.lbl_game_count.grid(row=3, column=0, sticky="ew", padx=16, pady=(4, 4))
+
+        # 可捲動賽程列表
+        self.games_scroll = ctk.CTkScrollableFrame(
+            sidebar,
+            fg_color=c["bg_main"],
+            corner_radius=8,
+            border_width=1,
+            border_color=c["border"],
+        )
+        self.games_scroll.grid(row=4, column=0, sticky="nsew", padx=12, pady=(0, 12))
+        self.games_scroll.grid_columnconfigure(0, weight=1)
+
+    def _build_right_workspace(self) -> None:
+        c = config.COLORS
+        self.right_scroll = ctk.CTkScrollableFrame(
+            self,
+            fg_color=c["bg_main"],
+            corner_radius=0,
+        )
+        self.right_scroll.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        self.right_scroll.grid_columnconfigure(0, weight=1)
+
+        self._build_scoreboard_and_stats_card(self.right_scroll)
+        self._build_bookmakers_and_adjust_card(self.right_scroll)
+        self._build_ev_calculator_card(self.right_scroll)
+
+    # ---- 右側頂部：即時記分板、各節比分與完整影響數據 ----
+    def _build_scoreboard_and_stats_card(self, parent: ctk.CTkFrame) -> None:
+        c = config.COLORS
+        card = ctk.CTkFrame(
+            parent,
+            fg_color=c["bg_card"],
+            corner_radius=10,
+            border_width=1,
+            border_color=c["border"],
+        )
+        card.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 8))
+        card.grid_columnconfigure(0, weight=1)
+
+        # 頂部即時記分板
+        sb_frame = ctk.CTkFrame(card, fg_color=c["bg_panel"], corner_radius=8)
+        sb_frame.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 6))
+        sb_frame.grid_columnconfigure((0, 2), weight=2)
+        sb_frame.grid_columnconfigure(1, weight=1)
+
+        # 客隊區
+        away_box = ctk.CTkFrame(sb_frame, fg_color="transparent")
+        away_box.grid(row=0, column=0, sticky="ew", padx=12, pady=10)
+        self.lbl_away_title = ctk.CTkLabel(
+            away_box,
+            text="客隊：--",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=18, weight="bold"),
+            text_color=c["text_primary"],
+            anchor="w",
+        )
+        self.lbl_away_title.pack(anchor="w")
+        self.lbl_away_sub = ctk.CTkLabel(
+            away_box,
+            text="戰績 -- ｜ 近10場 --",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            text_color=c["text_muted"],
+            anchor="w",
+        )
+        self.lbl_away_sub.pack(anchor="w", pady=(2, 0))
+
+        # 中央即時比分與狀態
+        center_box = ctk.CTkFrame(sb_frame, fg_color="transparent")
+        center_box.grid(row=0, column=1, sticky="ew", padx=6, pady=8)
+        self.lbl_score_big = ctk.CTkLabel(
+            center_box,
+            text="VS",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=28, weight="bold"),
+            text_color=c["accent_yellow"],
+        )
+        self.lbl_score_big.pack()
+        self.lbl_live_status = ctk.CTkLabel(
+            center_box,
+            text="請選擇賽事",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color=c["text_secondary"],
+        )
+        self.lbl_live_status.pack(pady=(2, 0))
+        self.lbl_start_time = ctk.CTkLabel(
+            center_box,
+            text="--",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+            text_color=c["text_muted"],
+        )
+        self.lbl_start_time.pack()
+
+        # 主隊區
+        home_box = ctk.CTkFrame(sb_frame, fg_color="transparent")
+        home_box.grid(row=0, column=2, sticky="ew", padx=12, pady=10)
+        self.lbl_home_title = ctk.CTkLabel(
+            home_box,
+            text="主隊：--",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=18, weight="bold"),
+            text_color=c["text_primary"],
+            anchor="e",
+        )
+        self.lbl_home_title.pack(anchor="e")
+        self.lbl_home_sub = ctk.CTkLabel(
+            home_box,
+            text="戰績 -- ｜ 近10場 --",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            text_color=c["text_muted"],
+            anchor="e",
+        )
+        self.lbl_home_sub.pack(anchor="e", pady=(2, 0))
+
+        # 各節比分條（進行中或已結束時顯示）
+        self.lbl_linescores = ctk.CTkLabel(
+            sb_frame,
+            text="",
+            font=ctk.CTkFont(family="Consolas", size=12),
+            text_color=c["text_secondary"],
+            justify="center",
+        )
+        self.lbl_linescores.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 8))
+        self.lbl_linescores.grid_remove()
+
+        # 影響因子警示標籤區（B2B / 4天3戰 / 休兵差 / 丹佛高海拔 / 盤口走勢）
+        self.badges_frame = ctk.CTkFrame(card, fg_color="transparent")
+        self.badges_frame.grid(row=1, column=0, sticky="ew", padx=16, pady=(2, 6))
+
+        # 核心影響比賽數據對比表
+        stats_grid = ctk.CTkFrame(card, fg_color=c["bg_panel"], corner_radius=8)
+        stats_grid.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 6))
+        for col in range(9):
+            stats_grid.grid_columnconfigure(col, weight=1)
+
+        headers = ["主/客", "球隊", "總戰績", "主/客戰績", "近10場", "場均得分", "場均失分", "淨勝分", "氣勢/休兵"]
+        for idx, text in enumerate(headers):
+            ctk.CTkLabel(
+                stats_grid,
+                text=text,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+                text_color=c["accent_yellow"],
+            ).grid(row=0, column=idx, padx=4, pady=(8, 4))
+
+        self.away_stat_labels: list[ctk.CTkLabel] = []
+        self.home_stat_labels: list[ctk.CTkLabel] = []
+
+        for row_idx, (role_text, target_list) in enumerate(
+            [("客隊", self.away_stat_labels), ("主隊", self.home_stat_labels)],
+            start=1,
+        ):
+            ctk.CTkLabel(
+                stats_grid,
+                text=role_text,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+                text_color=c["text_secondary"],
+            ).grid(row=row_idx, column=0, padx=4, pady=(2, 8 if row_idx == 2 else 4))
+
+            for col_idx in range(1, 9):
+                lbl = ctk.CTkLabel(
+                    stats_grid,
+                    text="--",
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+                    text_color=c["text_primary"],
+                )
+                lbl.grid(row=row_idx, column=col_idx, padx=4, pady=(2, 8 if row_idx == 2 else 4))
+                target_list.append(lbl)
+
+        # 進階攻防效率與 BPI 預測列（背景抓取 summary 後自動填入）
+        self.lbl_advanced_stats = ctk.CTkLabel(
+            card,
+            text="進階攻防數據（投籃% / 三分% / 籃板 / 助攻 / 失誤 / BPI 勝率）：選擇比賽後自動載入",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            text_color=c["text_secondary"],
+            anchor="w",
+            justify="left",
+        )
+        self.lbl_advanced_stats.grid(row=3, column=0, sticky="ew", padx=16, pady=(2, 6))
+
+        # 傷病情報簡表 + 一鍵帶入建議扣分
+        inj_top = ctk.CTkFrame(card, fg_color="transparent")
+        inj_top.grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 2))
+        inj_top.grid_columnconfigure(0, weight=1)
+
+        self.lbl_inj_header = ctk.CTkLabel(
+            inj_top,
+            text="傷病情報摘要（ESPN 公開回報，繁中狀態）",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color=c["text_secondary"],
+            anchor="w",
+        )
+        self.lbl_inj_header.grid(row=0, column=0, sticky="w")
+
+        self.btn_apply_inj_suggest = ctk.CTkButton(
+            inj_top,
+            text="套用建議傷兵扣分",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            fg_color=c["button_secondary"],
+            hover_color=c["button_secondary_hover"],
+            text_color=c["accent_yellow"],
+            width=130,
+            height=24,
+            command=self._apply_suggested_injuries,
+        )
+        self.btn_apply_inj_suggest.grid(row=0, column=1, sticky="e")
+
+        self.txt_injuries = ctk.CTkTextbox(
+            card,
+            height=68,
+            fg_color=c["bg_panel"],
+            text_color=c["text_secondary"],
+            border_width=1,
+            border_color=c["border"],
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            wrap="word",
+        )
+        self.txt_injuries.grid(row=5, column=0, sticky="ew", padx=16, pady=(2, 12))
+        self._set_textbox_readonly(self.txt_injuries, "尚未選擇比賽。")
+
+    # ---- 右側中段：各大莊家即時賠率自動 EV 比價 + 變數微調 ----
+    def _build_bookmakers_and_adjust_card(self, parent: ctk.CTkFrame) -> None:
+        c = config.COLORS
+        card = ctk.CTkFrame(
+            parent,
+            fg_color=c["bg_card"],
+            corner_radius=10,
+            border_width=1,
+            border_color=c["border"],
+        )
+        card.grid(row=1, column=0, sticky="ew", padx=14, pady=6)
+        card.grid_columnconfigure((0, 1, 2, 3), weight=1)
+
+        # 多莊家即時盤口比價標題
+        bm_top = ctk.CTkFrame(card, fg_color="transparent")
+        bm_top.grid(row=0, column=0, columnspan=4, sticky="ew", padx=16, pady=(12, 6))
+        bm_top.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            bm_top,
+            text="國際博彩公司即時讓分盤與自動 EV% 比價（點擊可切換套用該莊家賠率）",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+            text_color=c["accent_yellow"],
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+
+        self.lbl_odds_hint = ctk.CTkLabel(
+            bm_top,
+            text="",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+            text_color=c["text_muted"],
+            anchor="e",
+        )
+        self.lbl_odds_hint.grid(row=0, column=1, sticky="e")
+
+        self.bookmakers_frame = ctk.CTkFrame(card, fg_color=c["bg_panel"], corner_radius=8)
+        self.bookmakers_frame.grid(row=1, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 10))
+        self.bookmakers_frame.grid_columnconfigure(0, weight=1)
+
+        # 即時變數微調區
+        ctk.CTkLabel(
+            card,
+            text="即時變數微調（自動連動重算各莊家 EV% 與凱利注碼）",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+            text_color=c["text_secondary"],
+            anchor="w",
+        ).grid(row=2, column=0, columnspan=4, sticky="ew", padx=16, pady=(2, 6))
+
+        self.chk_home_b2b = ctk.CTkCheckBox(
+            card,
+            text=f"主隊背靠背 B2B ({config.B2B_PENALTY_HOME:+.1f} 分)",
+            variable=self.home_b2b_var,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            text_color=c["text_primary"],
+            fg_color=c["accent_yellow"],
+            hover_color=c["accent_yellow_hover"],
+            checkmark_color=c["text_on_yellow"],
+            command=self._on_variable_changed,
+        )
+        self.chk_home_b2b.grid(row=3, column=0, sticky="w", padx=16, pady=(0, 12))
+
+        self.chk_away_b2b = ctk.CTkCheckBox(
+            card,
+            text=f"客隊背靠背 B2B ({config.B2B_PENALTY_AWAY:+.1f} 分)",
+            variable=self.away_b2b_var,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            text_color=c["text_primary"],
+            fg_color=c["accent_yellow"],
+            hover_color=c["accent_yellow_hover"],
+            checkmark_color=c["text_on_yellow"],
+            command=self._on_variable_changed,
+        )
+        self.chk_away_b2b.grid(row=3, column=1, sticky="w", padx=8, pady=(0, 12))
+
+        inj_h_box = ctk.CTkFrame(card, fg_color="transparent")
+        inj_h_box.grid(row=3, column=2, sticky="ew", padx=8, pady=(0, 12))
+        ctk.CTkLabel(
+            inj_h_box,
+            text="主隊傷兵扣分：",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            text_color=c["text_secondary"],
+        ).pack(side="left")
+        self.entry_home_injury = ctk.CTkEntry(
+            inj_h_box,
+            width=72,
+            fg_color=c["bg_input"],
+            border_color=c["border"],
+            text_color=c["text_primary"],
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+        )
+        self.entry_home_injury.pack(side="left", padx=(4, 0))
+        self.entry_home_injury.insert(0, "0.0")
+        self.entry_home_injury.bind("<Return>", lambda _e: self._on_variable_changed())
+
+        inj_a_box = ctk.CTkFrame(card, fg_color="transparent")
+        inj_a_box.grid(row=3, column=3, sticky="ew", padx=(8, 16), pady=(0, 12))
+        ctk.CTkLabel(
+            inj_a_box,
+            text="客隊傷兵扣分：",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            text_color=c["text_secondary"],
+        ).pack(side="left")
+        self.entry_away_injury = ctk.CTkEntry(
+            inj_a_box,
+            width=72,
+            fg_color=c["bg_input"],
+            border_color=c["border"],
+            text_color=c["text_primary"],
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+        )
+        self.entry_away_injury.pack(side="left", padx=(4, 0))
+        self.entry_away_injury.insert(0, "0.0")
+        self.entry_away_injury.bind("<Return>", lambda _e: self._on_variable_changed())
+
+    # ---- 右側下段：運彩盤口與 EV 計算機 ----
+    def _build_ev_calculator_card(self, parent: ctk.CTkFrame) -> None:
+        c = config.COLORS
+        card = ctk.CTkFrame(
+            parent,
+            fg_color=c["bg_card"],
+            corner_radius=10,
+            border_width=1,
+            border_color=c["border"],
+        )
+        card.grid(row=2, column=0, sticky="ew", padx=14, pady=(6, 14))
+        card.grid_columnconfigure((0, 1, 2, 3), weight=1)
+
+        ctk.CTkLabel(
+            card,
+            text="運彩盤口與期望值（EV）精算機（已自動帶入最佳莊家賠率，亦可手動改寫）",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
+            text_color=c["accent_yellow"],
+            anchor="w",
+        ).grid(row=0, column=0, columnspan=4, sticky="ew", padx=16, pady=(12, 8))
+
+        labels = [
+            "主隊讓分盤（主讓負 / 受讓正）",
+            "盤口大小分（選填）",
+            "小數賠率（自動抓取莊家賠率）",
+            "評估投注方向",
+        ]
+        for idx, text in enumerate(labels):
+            ctk.CTkLabel(
+                card,
+                text=text,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+                text_color=c["text_secondary"],
+                anchor="w",
+            ).grid(row=1, column=idx, sticky="w", padx=(16 if idx == 0 else 8, 8), pady=(0, 2))
+
+        self.entry_spread = ctk.CTkEntry(
+            card,
+            fg_color=c["bg_input"],
+            border_color=c["border"],
+            text_color=c["text_primary"],
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13),
+            placeholder_text="例如 -5.5 或 +3.5",
+        )
+        self.entry_spread.grid(row=2, column=0, sticky="ew", padx=(16, 8), pady=(0, 10))
+        self.entry_spread.bind("<Return>", lambda _e: self.calculate_and_display(use_manual_odds=True))
+
+        self.entry_total = ctk.CTkEntry(
+            card,
+            fg_color=c["bg_input"],
+            border_color=c["border"],
+            text_color=c["text_primary"],
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13),
+            placeholder_text="例如 226.5",
+        )
+        self.entry_total.grid(row=2, column=1, sticky="ew", padx=8, pady=(0, 10))
+        self.entry_total.bind("<Return>", lambda _e: self.calculate_and_display(use_manual_odds=True))
+
+        self.entry_odds = ctk.CTkEntry(
+            card,
+            fg_color=c["bg_input"],
+            border_color=c["border"],
+            text_color=c["text_primary"],
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13),
+            placeholder_text="1.91",
+        )
+        self.entry_odds.grid(row=2, column=2, sticky="ew", padx=8, pady=(0, 10))
+        self.entry_odds.insert(0, f"{config.DEFAULT_DECIMAL_ODDS:.2f}")
+        self.entry_odds.bind("<Return>", lambda _e: self.calculate_and_display(use_manual_odds=True))
+
+        self.seg_bet_side = ctk.CTkSegmentedButton(
+            card,
+            values=["自動找價值方", "押主隊盤口", "押客隊盤口"],
+            variable=self.bet_side_var,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            selected_color="#A16207",
+            selected_hover_color="#854D0E",
+            text_color=c["text_primary"],
+            unselected_color=c["bg_input"],
+            unselected_hover_color=c["button_secondary_hover"],
+            command=lambda _v: self._on_variable_changed(),
+        )
+        self.seg_bet_side.grid(row=2, column=3, sticky="ew", padx=(8, 16), pady=(0, 10))
+
+        # 計算按鈕與驗證訊息
+        action_row = ctk.CTkFrame(card, fg_color="transparent")
+        action_row.grid(row=3, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 10))
+        action_row.grid_columnconfigure(1, weight=1)
+
+        self.btn_calculate = ctk.CTkButton(
+            action_row,
+            text="即時計算並存檔",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
+            fg_color=c["accent_yellow"],
+            hover_color=c["accent_yellow_hover"],
+            text_color=c["text_on_yellow"],
+            width=165,
+            height=38,
+            command=lambda: self.calculate_and_display(save_log=True, use_manual_odds=True),
+        )
+        self.btn_calculate.grid(row=0, column=0, sticky="w")
+
+        self.lbl_calc_error = ctk.CTkLabel(
+            action_row,
+            text="",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color=c["negative_red"],
+            anchor="w",
+        )
+        self.lbl_calc_error.grid(row=0, column=1, sticky="ew", padx=(14, 0))
+
+        # 4 格高對比指標看板
+        metrics_frame = ctk.CTkFrame(card, fg_color="transparent")
+        metrics_frame.grid(row=4, column=0, columnspan=4, sticky="ew", padx=16, pady=(2, 8))
+        metrics_frame.grid_columnconfigure((0, 1, 2, 3), weight=1)
+
+        self.metric_margin = self._create_metric_box(metrics_frame, 0, "預測分差（主 - 客）")
+        self.metric_edge = self._create_metric_box(metrics_frame, 1, "盤口價值差（Edge）")
+        self.metric_ev = self._create_metric_box(metrics_frame, 2, "模型勝率 / 期望值 EV%")
+        self.metric_kelly = self._create_metric_box(metrics_frame, 3, "1/4 凱利建議注碼")
+
+        # 綜合判定與大小分預測橫幅
+        self.banner_frame = ctk.CTkFrame(
+            card,
+            fg_color=c["bg_panel"],
+            corner_radius=8,
+            border_width=1,
+            border_color=c["border"],
+        )
+        self.banner_frame.grid(row=5, column=0, columnspan=4, sticky="ew", padx=16, pady=(2, 12))
+        self.banner_frame.grid_columnconfigure(0, weight=1)
+
+        self.lbl_recommendation = ctk.CTkLabel(
+            self.banner_frame,
+            text="選擇賽事後將自動以抓到的莊家賠率算出期望值。",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=15, weight="bold"),
+            text_color=c["text_secondary"],
+            anchor="w",
+        )
+        self.lbl_recommendation.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+
+        self.lbl_total_summary = ctk.CTkLabel(
+            self.banner_frame,
+            text="大小分模型預測：--",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+            text_color=c["text_secondary"],
+            anchor="w",
+        )
+        self.lbl_total_summary.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 4))
+
+        self.lbl_breakdown = ctk.CTkLabel(
+            self.banner_frame,
+            text="全因子模型拆解：--",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+            text_color=c["text_muted"],
+            anchor="w",
+            justify="left",
+        )
+        self.lbl_breakdown.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 10))
+
+    def _create_metric_box(
+        self,
+        parent: ctk.CTkFrame,
+        col: int,
+        title: str,
+    ) -> tuple[ctk.CTkLabel, ctk.CTkLabel]:
+        c = config.COLORS
+        box = ctk.CTkFrame(
+            parent,
+            fg_color=c["bg_panel"],
+            corner_radius=8,
+            border_width=1,
+            border_color=c["border"],
+        )
+        box.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 5, 0 if col == 3 else 5))
+
+        ctk.CTkLabel(
+            box,
+            text=title,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            text_color=c["text_muted"],
+        ).pack(anchor="w", padx=12, pady=(10, 2))
+
+        val_lbl = ctk.CTkLabel(
+            box,
+            text="--",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=20, weight="bold"),
+            text_color=c["text_primary"],
+        )
+        val_lbl.pack(anchor="w", padx=12, pady=(0, 2))
+
+        sub_lbl = ctk.CTkLabel(
+            box,
+            text="--",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+            text_color=c["text_secondary"],
+        )
+        sub_lbl.pack(anchor="w", padx=12, pady=(0, 10))
+        return val_lbl, sub_lbl
+
+    # ---- 底部狀態列 ----
+    def _build_status_bar(self) -> None:
+        c = config.COLORS
+        bar = ctk.CTkFrame(
+            self,
+            height=34,
+            corner_radius=0,
+            fg_color=c["bg_panel"],
+            border_width=1,
+            border_color=c["border"],
+        )
+        bar.grid(row=1, column=0, columnspan=2, sticky="ew")
+        bar.grid_columnconfigure(1, weight=1)
+
+        self.lbl_source_badge = ctk.CTkLabel(
+            bar,
+            text=" 初始化 ",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            fg_color=c["button_secondary"],
+            text_color=c["accent_yellow"],
+            corner_radius=4,
+            padx=8,
+        )
+        self.lbl_source_badge.grid(row=0, column=0, padx=(12, 8), pady=5)
+
+        self.lbl_status = ctk.CTkLabel(
+            bar,
+            text="就緒",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            text_color=c["text_secondary"],
+            anchor="w",
+        )
+        self.lbl_status.grid(row=0, column=1, sticky="ew", pady=5)
+
+        self.progress_bar = ctk.CTkProgressBar(
+            bar,
+            width=140,
+            height=10,
+            mode="indeterminate",
+            progress_color=c["accent_yellow"],
+            fg_color=c["bg_input"],
+        )
+        self.progress_bar.grid(row=0, column=2, padx=(8, 14), pady=5)
+        self.progress_bar.grid_remove()
+
+    # ------------------------------------------------------------------
+    # 多莊家 API Key 設定彈窗（支援 Bet365 / Pinnacle / FanDuel / BetMGM）
+    # ------------------------------------------------------------------
+    def _open_odds_settings_dialog(self) -> None:
+        c = config.COLORS
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("多莊家即時賠率設定（Bet365 / Pinnacle / DraftKings）")
+        dlg.geometry("540x310")
+        dlg.configure(fg_color=c["bg_main"])
+        dlg.transient(self)
+        dlg.grab_set()
+
+        ctk.CTkLabel(
+            dlg,
+            text="多莊家即時賠率來源設定",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=16, weight="bold"),
+            text_color=c["accent_yellow"],
+        ).pack(anchor="w", padx=20, pady=(16, 6))
+
+        ctk.CTkLabel(
+            dlg,
+            text=(
+                "• 免設定狀態：程式已自動從 ESPN 抓取 DraftKings 即時讓分與雙邊小數賠率。\n"
+                "• 進階多莊家：若要同時抓取 Bet365、Pinnacle、FanDuel、BetMGM 並自動比價，\n"
+                "  請於 the-odds-api.com 申請免費 API Key（每月 500 次免費額度）填入下方。\n"
+                "  （不直接硬爬反爬蟲網頁，確保執行檔 100% 穩定不被封鎖）"
+            ),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            text_color=c["text_secondary"],
+            justify="left",
+        ).pack(anchor="w", padx=20, pady=(0, 12))
+
+        ctk.CTkLabel(
+            dlg,
+            text="The Odds API Key（留空代表僅使用內建 ESPN / DraftKings 即時賠率）：",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color=c["text_primary"],
+        ).pack(anchor="w", padx=20, pady=(0, 4))
+
+        entry_key = ctk.CTkEntry(
+            dlg,
+            fg_color=c["bg_input"],
+            border_color=c["border"],
+            text_color=c["text_primary"],
+            font=ctk.CTkFont(family="Consolas", size=12),
+            placeholder_text="貼上你的免費 The Odds API Key...",
+        )
+        entry_key.pack(fill="x", padx=20, pady=(0, 16))
+        existing_key = self.db.get_setting("the_odds_api_key", "")
+        if existing_key:
+            entry_key.insert(0, existing_key)
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.pack(fill="x", padx=20, pady=(0, 14))
+
+        def _save_and_refresh() -> None:
+            new_key = entry_key.get().strip()
+            self.db.set_setting("the_odds_api_key", new_key)
+            dlg.destroy()
+            status_msg = (
+                "已儲存多莊家 API Key，正在重新抓取 Bet365 / Pinnacle 等即時賠率..."
+                if new_key
+                else "已清空 API Key，將使用內建免金鑰 ESPN / DraftKings 即時賠率"
+            )
+            self._set_status(status_msg, source="loading")
+            self.start_fetch_games(date_yyyymmdd=self._last_fetch_date, use_demo=False)
+
+        ctk.CTkButton(
+            btn_row,
+            text="儲存並立即更新賠率",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+            fg_color=c["accent_yellow"],
+            hover_color=c["accent_yellow_hover"],
+            text_color=c["text_on_yellow"],
+            command=_save_and_refresh,
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            btn_row,
+            text="取消",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13),
+            fg_color=c["button_secondary"],
+            hover_color=c["button_secondary_hover"],
+            text_color=c["text_primary"],
+            command=dlg.destroy,
+        ).pack(side="left", padx=(10, 0))
+
+    # ------------------------------------------------------------------
+    # 資料載入、背景執行緒與 60 秒自動刷新
+    # ------------------------------------------------------------------
+    def _load_initial_cache(self) -> None:
+        cached_games, last_ts = self.db.load_latest_games(include_demo=False)
+        if cached_games:
+            localized = [localize_game_dict(g) for g in cached_games]
+            self._apply_fetch_result(
+                FetchResult(
+                    games=localized,
+                    source="sqlite_cache",
+                    message=f"已載入上次本機快取（共 {len(localized)} 場，快取時間：{last_ts or '未知'}）",
+                    updated_at=last_ts or "",
+                )
+            )
+        else:
+            self._set_status("本機尚無快取，準備連線 ESPN 抓取今日即時比分與賠率...", source="init")
+
+    def _fetch_upcoming_slate(self) -> None:
+        now_tw = datetime.now(TW_TZ)
+        us_east_today = (now_tw - timedelta(hours=12)).strftime("%Y%m%d")
+        self.start_fetch_games(date_yyyymmdd=us_east_today, use_demo=False)
+
+    def _toggle_auto_refresh(self) -> None:
+        if self.auto_refresh_var.get():
+            self._set_status("已開啟每 60 秒自動背景刷新即時比分。", source=None)
+            self._schedule_auto_refresh()
+        else:
+            if self._auto_refresh_job is not None:
+                try:
+                    self.after_cancel(self._auto_refresh_job)
+                except Exception:
+                    pass
+                self._auto_refresh_job = None
+            self._set_status("已關閉自動刷新即時比分。", source=None)
+
+    def _schedule_auto_refresh(self) -> None:
+        if self._auto_refresh_job is not None:
+            try:
+                self.after_cancel(self._auto_refresh_job)
+            except Exception:
+                pass
+        if self.auto_refresh_var.get():
+            self._auto_refresh_job = self.after(
+                config.AUTO_REFRESH_INTERVAL_MS,
+                self._run_auto_refresh_tick,
+            )
+
+    def _run_auto_refresh_tick(self) -> None:
+        self._auto_refresh_job = None
+        if not self.auto_refresh_var.get():
+            return
+        if not self._is_fetching and not self._last_fetch_demo:
+            self.start_fetch_games(date_yyyymmdd=self._last_fetch_date, use_demo=False)
+        self._schedule_auto_refresh()
+
+    def start_fetch_games(
+        self,
+        *,
+        date_yyyymmdd: str | None = None,
+        use_demo: bool = False,
+    ) -> None:
+        if self._is_fetching:
+            return
+
+        self._is_fetching = True
+        self._last_fetch_date = date_yyyymmdd
+        self._last_fetch_demo = use_demo
+        self._set_fetch_buttons_state("disabled")
+        self.progress_bar.grid()
+        self.progress_bar.start()
+
+        if use_demo:
+            self._set_status("正在載入全繁中模擬測試資料（含即時比分與多莊家比價）...", source="loading")
+        elif date_yyyymmdd:
+            self._set_status(f"正在背景抓取 {date_yyyymmdd} 賽程、休兵疲勞度、傷病與國際莊家賠率...", source="loading")
+        else:
+            self._set_status("正在背景同步今日即時比分、各節分數、戰績數據與莊家賠率...", source="loading")
+
+        worker = threading.Thread(
+            target=self._fetch_worker,
+            kwargs={"date_yyyymmdd": date_yyyymmdd, "use_demo": use_demo},
+            daemon=True,
+        )
+        worker.start()
+        self.after(80, self._poll_fetch_queue)
+
+    def _fetch_worker(self, *, date_yyyymmdd: str | None, use_demo: bool) -> None:
+        try:
+            result = self.fetcher.fetch_games(date_yyyymmdd=date_yyyymmdd, use_demo=use_demo)
+        except Exception as exc:
+            logger.exception("背景抓取發生未預期錯誤: %s", exc)
+            result = FetchResult(
+                games=[],
+                source="empty",
+                message=f"抓取過程發生異常：{exc}",
+                updated_at="",
+                error=str(exc),
+            )
+        self._fetch_queue.put(result)
+
+    def _poll_fetch_queue(self) -> None:
+        try:
+            result = self._fetch_queue.get_nowait()
+        except queue.Empty:
+            if self._is_fetching:
+                self.after(80, self._poll_fetch_queue)
+            return
+        self._on_fetch_complete(result)
+
+    def _on_fetch_complete(self, result: FetchResult) -> None:
+        self._is_fetching = False
+        self.progress_bar.stop()
+        self.progress_bar.grid_remove()
+        self._set_fetch_buttons_state("normal")
+        self._apply_fetch_result(result)
+
+    def _set_fetch_buttons_state(self, state: str) -> None:
+        for btn in (self.btn_refresh_today, self.btn_refresh_tomorrow, self.btn_demo_mode):
+            btn.configure(state=state)
+
+    def _apply_fetch_result(self, result: FetchResult) -> None:
+        prev_selected_id = str(self.selected_game.get("game_id", "")) if self.selected_game else ""
+        self.games = result.games
+        self._set_status(result.message, source=result.source)
+        self._render_games_list()
+
+        if self.games:
+            # 若原先選中的場次仍在新清單內，自動保持選中並刷新即時分數！
+            match = next((g for g in self.games if str(g.get("game_id", "")) == prev_selected_id), None)
+            self.select_game(match or self.games[0])
+        else:
+            self.selected_game = None
+            self._clear_matchup_view()
+
+    # 單場進階攻防數據背景抓取
+    def _fetch_detail_async(self, game_id: str) -> None:
+        if not game_id or game_id.startswith("DEMO_") or game_id in self._detail_cache:
+            return
+
+        def _worker() -> None:
+            detail = self.fetcher.fetch_game_detail(game_id)
+            self._detail_queue.put((game_id, detail))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _poll_detail_queue(self) -> None:
+        try:
+            while True:
+                gid, detail = self._detail_queue.get_nowait()
+                if detail:
+                    self._detail_cache[gid] = detail
+                    if self.selected_game and str(self.selected_game.get("game_id", "")) == gid:
+                        self._render_advanced_detail(self.selected_game, detail)
+        except queue.Empty:
+            pass
+        self.after(250, self._poll_detail_queue)
+
+    # ------------------------------------------------------------------
+    # 左側繁中即時賽程清單渲染與切換
+    # ------------------------------------------------------------------
+    def _render_games_list(self) -> None:
+        c = config.COLORS
+        for child in self.games_scroll.winfo_children():
+            child.destroy()
+        self._game_buttons.clear()
+
+        self.lbl_game_count.configure(text=f"賽程與即時比分（共 {len(self.games)} 場）")
+
+        if not self.games:
+            ctk.CTkLabel(
+                self.games_scroll,
+                text="目前無可顯示賽程。\n可點擊「明日盤口賽程」或「模擬模式 (Demo)」。",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+                text_color=c["text_muted"],
+                justify="center",
+            ).grid(row=0, column=0, padx=10, pady=24)
+            return
+
+        for idx, game in enumerate(self.games):
+            gid = str(game.get("game_id", idx))
+            raw = game.get("raw") or {}
+            away_short = str(raw.get("away_short") or game.get("away_team", ""))
+            home_short = str(raw.get("home_short") or game.get("home_team", ""))
+            state = str(raw.get("game_state", "pre"))
+            away_sc = raw.get("away_score")
+            home_sc = raw.get("home_score")
+            status_zh = str(game.get("status", ""))
+
+            # 第一行：即時／最終分數或未開賽盤口
+            if state in ("in", "post") and away_sc is not None and home_sc is not None:
+                live_prefix = "● " if state == "in" else ""
+                line1 = f"{live_prefix}{away_short} {away_sc} - {home_sc} {home_short}  [{status_zh}]"
+            else:
+                odds_hint = game.get("odds_details") or "盤口未開"
+                line1 = f"{away_short} @ {home_short}   [{odds_hint}]"
+
+            # 第二行：時間 + 疲勞警示 + 自動 EV 速覽
+            time_short = str(game.get("start_time_tw", "")).replace(" (台灣時間)", "")
+            ev_preview = self._quick_ev_badge(game)
+            tags: list[str] = []
+            if game.get("away_b2b"):
+                tags.append(f"{away_short}B2B")
+            if game.get("home_b2b"):
+                tags.append(f"{home_short}B2B")
+            if ev_preview:
+                tags.append(ev_preview)
+            line2 = f"{time_short}" + (f" ｜ {' / '.join(tags)}" if tags else "")
+
+            btn = ctk.CTkButton(
+                self.games_scroll,
+                text=f"{line1}\n{line2}",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+                fg_color=c["bg_card"],
+                hover_color=c["button_secondary_hover"],
+                text_color=c["text_primary"],
+                border_width=1,
+                border_color=c["live_red"] if state == "in" else c["border"],
+                anchor="w",
+                height=56,
+                command=lambda g=game: self.select_game(g),
+            )
+            btn.grid(row=idx, column=0, sticky="ew", padx=4, pady=4)
+            self._game_buttons[gid] = btn
+
+    @staticmethod
+    def _quick_ev_badge(game: dict[str, Any]) -> str:
+        """在不卡頓前提下，對已有莊家盤口的賽事快速標示最高 EV%。"""
+        if game.get("ref_spread") is None:
+            return ""
+        evals = evaluate_bookmakers(game)
+        if evals and evals[0].ev_percent is not None:
+            ev = evals[0].ev_percent
+            return f"EV {ev:+.1f}%"
+        return ""
+
+    def select_game(self, game: dict[str, Any]) -> None:
+        """切換右側主畫面為指定場次、顯示繁中即時比分與自動算出莊家期望值。"""
+        c = config.COLORS
+        self.selected_game = game
+        selected_id = str(game.get("game_id", ""))
+        raw = game.get("raw") or {}
+
+        for gid, btn in self._game_buttons.items():
+            if gid == selected_id:
+                btn.configure(border_color=c["accent_yellow"], border_width=2, fg_color="#2A2614")
+            else:
+                g_match = next((x for x in self.games if str(x.get("game_id", "")) == gid), None)
+                is_live = bool(g_match and (g_match.get("raw") or {}).get("game_state") == "in")
+                btn.configure(
+                    border_color=c["live_red"] if is_live else c["border"],
+                    border_width=1,
+                    fg_color=c["bg_card"],
+                )
+
+        # 1. 繁中即時記分板與各節比分
+        away_zh = str(game.get("away_team", "客隊"))
+        home_zh = str(game.get("home_team", "主隊"))
+        away_short = str(raw.get("away_short") or away_zh)
+        home_short = str(raw.get("home_short") or home_zh)
+        away_seed = f"第{raw['away_seed']}名 ｜ " if raw.get("away_seed") else ""
+        home_seed = f"第{raw['home_seed']}名 ｜ " if raw.get("home_seed") else ""
+
+        self.lbl_away_title.configure(text=f"客：{away_zh}")
+        self.lbl_away_sub.configure(
+            text=f"{away_seed}總戰績 {game.get('away_record') or '-'} ｜ 客場 {game.get('away_away_record') or '-'} ｜ 近10場 {game.get('away_last10') or '-'}"
+        )
+        self.lbl_home_title.configure(text=f"主：{home_zh}")
+        self.lbl_home_sub.configure(
+            text=f"{home_seed}總戰績 {game.get('home_record') or '-'} ｜ 主場 {game.get('home_home_record') or '-'} ｜ 近10場 {game.get('home_last10') or '-'}"
+        )
+
+        state = str(raw.get("game_state", "pre"))
+        away_sc = raw.get("away_score")
+        home_sc = raw.get("home_score")
+        status_zh = str(game.get("status", "尚未開賽"))
+
+        if state in ("in", "post") and away_sc is not None and home_sc is not None:
+            self.lbl_score_big.configure(
+                text=f"{away_sc}  :  {home_sc}",
+                text_color=c["accent_yellow"],
+            )
+            self.lbl_live_status.configure(
+                text=f"● LIVE {status_zh}" if state == "in" else f"最終比分 ｜ {status_zh}",
+                text_color=c["negative_red"] if state == "in" else c["positive_green"],
+            )
+        else:
+            self.lbl_score_big.configure(text="VS", text_color=c["accent_yellow"])
+            self.lbl_live_status.configure(text=status_zh, text_color=c["text_secondary"])
+
+        self.lbl_start_time.configure(text=str(game.get("start_time_tw", "--")))
+
+        # 各節得分表（Q1~Q4 / OT）
+        a_ls = raw.get("away_linescores") or []
+        h_ls = raw.get("home_linescores") or []
+        if a_ls and h_ls:
+            max_q = max(len(a_ls), len(h_ls))
+            q_headers = [f"Q{i+1}" if i < 4 else f"OT{i-3}" for i in range(max_q)]
+            header_line = "        " + "  ".join(f"{q:>4}" for q in q_headers) + "   總分"
+            away_line = f"客隊    " + "  ".join(f"{a_ls[i] if i < len(a_ls) else '-':>4}" for i in range(max_q)) + f"   {away_sc:>3}"
+            home_line = f"主隊    " + "  ".join(f"{h_ls[i] if i < len(h_ls) else '-':>4}" for i in range(max_q)) + f"   {home_sc:>3}"
+            self.lbl_linescores.configure(text=f"{header_line}\n{away_line}\n{home_line}")
+            self.lbl_linescores.grid()
+        else:
+            self.lbl_linescores.grid_remove()
+
+        # 2. 影響因子警示標籤
+        for child in self.badges_frame.winfo_children():
+            child.destroy()
+
+        if game.get("home_b2b"):
+            self._add_badge(f"主隊 {home_short} B2B ({config.B2B_PENALTY_HOME:+.1f})", c["negative_red"], "#FFFFFF")
+        if game.get("away_b2b"):
+            self._add_badge(f"客隊 {away_short} B2B ({config.B2B_PENALTY_AWAY:+.1f})", c["negative_red"], "#FFFFFF")
+        if raw.get("home_3in4"):
+            self._add_badge(f"{home_short} 4天3戰 (-1.0)", c["warning_amber"], "#121212")
+        if raw.get("away_3in4"):
+            self._add_badge(f"{away_short} 4天3戰 (-1.0)", c["warning_amber"], "#121212")
+        if game.get("home_abbr") in config.HIGH_ALTITUDE_TEAM_ABBRS:
+            self._add_badge(f"丹佛高海拔主場 (+{config.DENVER_ALTITUDE_BONUS:.1f})", c["accent_yellow"], c["text_on_yellow"])
+        h_rest = raw.get("home_rest_days")
+        a_rest = raw.get("away_rest_days")
+        if h_rest is not None and a_rest is not None:
+            self._add_badge(f"休兵天數：主 {h_rest} 天 / 客 {a_rest} 天", c["button_secondary"], c["text_primary"])
+        open_sp = raw.get("open_spread")
+        cur_sp = game.get("ref_spread")
+        if open_sp is not None and cur_sp is not None and open_sp != cur_sp:
+            self._add_badge(f"盤口異動：{open_sp:+.1f} → {cur_sp:+.1f}", "#1D4ED8", "#FFFFFF")
+        if game.get("is_demo"):
+            self._add_badge("模擬測試資料", c["warning_amber"], "#121212")
+
+        # 3. 完整影響數據表
+        def _fmt_num(val: Any, signed: bool = False) -> str:
+            if isinstance(val, (int, float)):
+                return f"{val:+.1f}" if signed else f"{val:.1f}"
+            return "--"
+
+        away_vals = [
+            away_short,
+            game.get("away_record") or "-",
+            game.get("away_away_record") or "-",
+            game.get("away_last10") or "-",
+            _fmt_num(raw.get("away_ppg")),
+            _fmt_num(raw.get("away_opp_ppg")),
+            _fmt_num(raw.get("away_point_diff"), signed=True),
+            f"{_format_streak_zh(raw.get('away_streak'))} / 休{a_rest if a_rest is not None else '?'}天",
+        ]
+        home_vals = [
+            home_short,
+            game.get("home_record") or "-",
+            game.get("home_home_record") or "-",
+            game.get("home_last10") or "-",
+            _fmt_num(raw.get("home_ppg")),
+            _fmt_num(raw.get("home_opp_ppg")),
+            _fmt_num(raw.get("home_point_diff"), signed=True),
+            f"{_format_streak_zh(raw.get('home_streak'))} / 休{h_rest if h_rest is not None else '?'}天",
+        ]
+        for lbl, val in zip(self.away_stat_labels, away_vals):
+            lbl.configure(text=val)
+        for lbl, val in zip(self.home_stat_labels, home_vals):
+            lbl.configure(text=val)
+
+        # 4. 進階攻防數據（若已快取直接顯示，否則背景抓取）
+        if selected_id in self._detail_cache:
+            self._render_advanced_detail(game, self._detail_cache[selected_id])
+        elif selected_id.startswith("DEMO_"):
+            self.lbl_advanced_stats.configure(
+                text="進階攻防（模擬）：投籃命中率 48.5% vs 46.2% ｜ 三分 37.8% vs 35.1% ｜ 場均籃板 45.2 vs 43.1 ｜ 助攻 28.4 vs 25.8"
+            )
+        else:
+            self.lbl_advanced_stats.configure(text="正在背景載入雙方進階攻防數據（FG% / 3P% / 籃板 / 助攻 / 失誤 / BPI 勝率）...")
+            self._fetch_detail_async(selected_id)
+
+        # 5. 繁中傷病名單與參考扣分
+        injuries = game.get("injuries") or []
+        h_sug, a_sug = estimate_injury_suggestion(injuries)
+        self.lbl_inj_header.configure(
+            text=f"傷病情報摘要（共 {len(injuries)} 筆 ｜ 參考扣分建議：主 -{h_sug:.1f} / 客 -{a_sug:.1f} 分）"
+        )
+        if injuries:
+            lines = []
+            for item in injuries[:16]:
+                team_zh = item.get("team") or config.translate_team_name(abbr=str(item.get("abbr", "")), short=True)[0]
+                player = item.get("player", "")
+                pos = f"({item['position']})" if item.get("position") else ""
+                status = config.translate_injury_status(str(item.get("status", "")))
+                lines.append(f"• [{team_zh}] {player}{pos} - {status}")
+            if len(injuries) > 16:
+                lines.append(f"... 共 {len(injuries)} 筆傷病紀錄")
+            self._set_textbox_readonly(self.txt_injuries, "\n".join(lines))
+        else:
+            self._set_textbox_readonly(self.txt_injuries, "目前雙方無回報傷病名單。")
+
+        # 6. 同步微調控制項
+        self.home_b2b_var.set(bool(game.get("home_b2b")))
+        self.away_b2b_var.set(bool(game.get("away_b2b")))
+        self._set_entry_value(self.entry_home_injury, "0.0")
+        self._set_entry_value(self.entry_away_injury, "0.0")
+        self.lbl_calc_error.configure(text="")
+
+        # 7. 渲染多莊家比價表並自動套用最佳莊家賠率算出 EV%
+        self._refresh_bookmakers_and_auto_calc(apply_best_book=True)
+
+    def _render_advanced_detail(self, game: dict[str, Any], detail: dict[str, Any]) -> None:
+        raw = game.get("raw") or {}
+        home_abbr = str(game.get("home_abbr", ""))
+        away_abbr = str(game.get("away_abbr", ""))
+        home_short = str(raw.get("home_short") or home_abbr)
+        away_short = str(raw.get("away_short") or away_abbr)
+
+        ts = detail.get("team_stats") or {}
+        h_st = ts.get(home_abbr) or {}
+        a_st = ts.get(away_abbr) or {}
+
+        parts: list[str] = []
+        if h_st or a_st:
+            parts.append(
+                f"投籃%：{away_short} {a_st.get('fieldGoalPct', '-')}% vs {home_short} {h_st.get('fieldGoalPct', '-')}%"
+            )
+            parts.append(
+                f"三分%：{a_st.get('threePointFieldGoalPct', '-')}% vs {h_st.get('threePointFieldGoalPct', '-')}%"
+            )
+            parts.append(f"籃板：{a_st.get('avgRebounds', '-')} vs {h_st.get('avgRebounds', '-')}")
+            parts.append(f"助攻：{a_st.get('avgAssists', '-')} vs {h_st.get('avgAssists', '-')}")
+            parts.append(f"失誤：{a_st.get('avgTotalTurnovers', '-')} vs {h_st.get('avgTotalTurnovers', '-')}")
+
+        bpi = detail.get("bpi_home_win_prob")
+        if bpi is not None:
+            parts.append(f"ESPN BPI 主隊勝率：{bpi:.1f}%")
+        series = detail.get("season_series")
+        if series:
+            parts.append(f"本季交手：{series}")
+
+        if parts:
+            self.lbl_advanced_stats.configure(text="進階攻防：" + " ｜ ".join(parts))
+        else:
+            self.lbl_advanced_stats.configure(text="進階攻防數據：暫無此場詳細統計。")
+
+        # 若該場原先沒有莊家賠率，但 summary.pickcenter 有補充，則自動補入並重算
+        summary_books = detail.get("summary_bookmakers") or []
+        if summary_books and not (raw.get("bookmakers") or []):
+            raw["bookmakers"] = summary_books
+            first = summary_books[0]
+            if game.get("ref_spread") is None and first.get("home_spread") is not None:
+                game["ref_spread"] = first["home_spread"]
+            if game.get("ref_over_under") is None and first.get("over_under") is not None:
+                game["ref_over_under"] = first["over_under"]
+            self._refresh_bookmakers_and_auto_calc(apply_best_book=True)
+
+    # ------------------------------------------------------------------
+    # 多莊家即時盤口比價與自動 EV 試算
+    # ------------------------------------------------------------------
+    def _on_variable_changed(self) -> None:
+        if self.selected_game is None:
+            return
+        self._refresh_bookmakers_and_auto_calc(apply_best_book=False)
+
+    def _apply_suggested_injuries(self) -> None:
+        if self.selected_game is None:
+            return
+        h_sug, a_sug = estimate_injury_suggestion(self.selected_game.get("injuries") or [])
+        self._set_entry_value(self.entry_home_injury, f"{h_sug:.1f}")
+        self._set_entry_value(self.entry_away_injury, f"{a_sug:.1f}")
+        self._refresh_bookmakers_and_auto_calc(apply_best_book=False)
+
+    def _refresh_bookmakers_and_auto_calc(self, *, apply_best_book: bool) -> None:
+        c = config.COLORS
+        for child in self.bookmakers_frame.winfo_children():
+            child.destroy()
+
+        if self.selected_game is None:
+            return
+
+        has_key = bool(self.db.get_setting("the_odds_api_key", "").strip())
+        self.lbl_odds_hint.configure(
+            text="已啟用多莊家 API (Bet365 等)" if has_key else "目前為 ESPN/DraftKings 免費盤口（可點左側啟用 Bet365 等）"
+        )
+
+        try:
+            home_inj = self._parse_float_field(self.entry_home_injury.get(), "主隊傷兵扣分", default=0.0) or 0.0
+            away_inj = self._parse_float_field(self.entry_away_injury.get(), "客隊傷兵扣分", default=0.0) or 0.0
+        except ValueError:
+            home_inj, away_inj = 0.0, 0.0
+
+        side_map = {"自動找價值方": "auto", "押主隊盤口": "home", "押客隊盤口": "away"}
+        bet_side = side_map.get(self.bet_side_var.get(), "auto")
+
+        evals = evaluate_bookmakers(
+            self.selected_game,
+            home_b2b=self.home_b2b_var.get(),
+            away_b2b=self.away_b2b_var.get(),
+            home_injury_penalty=home_inj,
+            away_injury_penalty=away_inj,
+            bet_side=bet_side,
+        )
+
+        if not evals:
+            ctk.CTkLabel(
+                self.bookmakers_frame,
+                text="目前此場無國際莊家開出讓分盤口（已結束比賽或尚未開盤），可於下方手動輸入讓分與賠率試算。",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+                text_color=c["text_muted"],
+            ).grid(row=0, column=0, padx=12, pady=10, sticky="w")
+
+            if apply_best_book:
+                self._active_bookmaker_name = "手動輸入"
+                self._active_bookmaker_raw = None
+                ref_sp = self.selected_game.get("ref_spread")
+                ref_ou = self.selected_game.get("ref_over_under")
+                self._set_entry_value(self.entry_spread, f"{ref_sp:+.1f}" if ref_sp is not None else "")
+                self._set_entry_value(self.entry_total, f"{ref_ou:.1f}" if ref_ou is not None else "")
+                self._set_entry_value(self.entry_odds, f"{config.DEFAULT_DECIMAL_ODDS:.2f}")
+                if ref_sp is not None:
+                    self.calculate_and_display(save_log=False, use_manual_odds=True)
+                else:
+                    self._reset_result_cards("此場尚無開盤資訊，請手動填入「主隊讓分盤」與「賠率」後按即時計算。")
+            return
+
+        # 繪製莊家比價表
+        hdr = ctk.CTkFrame(self.bookmakers_frame, fg_color="transparent")
+        hdr.grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 2))
+        col_weights = [2, 1, 2, 2, 1, 1, 1]
+        for idx, w in enumerate(col_weights):
+            hdr.grid_columnconfigure(idx, weight=w)
+        for idx, text in enumerate(["博彩公司", "主隊讓分", "主/客讓分賠率", "建議方向", "Edge", "期望值 EV%", "操作"]):
+            ctk.CTkLabel(
+                hdr,
+                text=text,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+                text_color=c["accent_yellow"],
+            ).grid(row=0, column=idx, padx=4)
+
+        for row_idx, ev_item in enumerate(evals[:6], start=1):
+            row = ctk.CTkFrame(
+                self.bookmakers_frame,
+                fg_color="#1E2920" if (row_idx == 1 and (ev_item.ev_percent or -1) > 0) else "#1E1E1E",
+                corner_radius=6,
+            )
+            row.grid(row=row_idx, column=0, sticky="ew", padx=8, pady=2)
+            for idx, w in enumerate(col_weights):
+                row.grid_columnconfigure(idx, weight=w)
+
+            sp_txt = f"{ev_item.home_spread:+.1f}" if ev_item.home_spread is not None else "--"
+            odds_pair = (
+                f"{ev_item.home_spread_odds:.2f} / {ev_item.away_spread_odds:.2f}"
+                if (ev_item.home_spread_odds and ev_item.away_spread_odds)
+                else (f"{ev_item.best_odds:.2f}" if ev_item.best_odds else "--")
+            )
+            edge_txt = f"{ev_item.edge:+.2f}" if ev_item.edge is not None else "--"
+            ev_txt = f"{ev_item.ev_percent:+.2f}%" if ev_item.ev_percent is not None else "--"
+            ev_color = c["positive_green"] if (ev_item.ev_percent or -1) > 0 else c["negative_red"]
+
+            ctk.CTkLabel(row, text=ev_item.bookmaker, font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"), text_color=c["text_primary"]).grid(row=0, column=0, padx=4, pady=5)
+            ctk.CTkLabel(row, text=sp_txt, font=ctk.CTkFont(family=FONT_FAMILY, size=11), text_color=c["text_primary"]).grid(row=0, column=1, padx=4)
+            ctk.CTkLabel(row, text=odds_pair, font=ctk.CTkFont(family=FONT_FAMILY, size=11), text_color=c["text_secondary"]).grid(row=0, column=2, padx=4)
+            ctk.CTkLabel(row, text=ev_item.best_side_label, font=ctk.CTkFont(family=FONT_FAMILY, size=11), text_color=c["accent_yellow"]).grid(row=0, column=3, padx=4)
+            ctk.CTkLabel(row, text=edge_txt, font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"), text_color=c["text_primary"]).grid(row=0, column=4, padx=4)
+            ctk.CTkLabel(row, text=ev_txt, font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"), text_color=ev_color).grid(row=0, column=5, padx=4)
+            ctk.CTkButton(
+                row,
+                text="套用",
+                width=52,
+                height=24,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+                fg_color=c["accent_yellow"],
+                hover_color=c["accent_yellow_hover"],
+                text_color=c["text_on_yellow"],
+                command=lambda item=ev_item: self._apply_bookmaker_item(item),
+            ).grid(row=0, column=6, padx=4, pady=3)
+
+        if apply_best_book:
+            self._apply_bookmaker_item(evals[0])
+        elif self.entry_spread.get().strip():
+            # 保留使用者當前讓分，重算最新 EV
+            self.calculate_and_display(save_log=False, use_manual_odds=False)
+
+    def _apply_bookmaker_item(self, item: BookmakerEvaluation) -> None:
+        self._active_bookmaker_name = item.bookmaker
+        self._active_bookmaker_raw = item.raw_book
+        if item.home_spread is not None:
+            self._set_entry_value(self.entry_spread, f"{item.home_spread:+.1f}")
+        if item.over_under is not None:
+            self._set_entry_value(self.entry_total, f"{item.over_under:.1f}")
+        if item.best_odds is not None:
+            self._set_entry_value(self.entry_odds, f"{item.best_odds:.2f}")
+        self.calculate_and_display(save_log=False, use_manual_odds=False)
+
+    def _add_badge(self, text: str, bg: str, fg: str) -> None:
+        ctk.CTkLabel(
+            self.badges_frame,
+            text=f"  {text}  ",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            fg_color=bg,
+            text_color=fg,
+            corner_radius=6,
+            height=24,
+        ).pack(side="left", padx=(0, 6), pady=2)
+
+    # ------------------------------------------------------------------
+    # EV 與凱利即時計算
+    # ------------------------------------------------------------------
+    def calculate_and_display(
+        self,
+        *,
+        save_log: bool = True,
+        use_manual_odds: bool = True,
+    ) -> PredictionResult | None:
+        if self.selected_game is None:
+            self.lbl_calc_error.configure(text="請先從左側清單選擇一場比賽。")
+            return None
+
+        try:
+            home_inj = self._parse_float_field(self.entry_home_injury.get(), "主隊傷兵扣分", default=0.0)
+            away_inj = self._parse_float_field(self.entry_away_injury.get(), "客隊傷兵扣分", default=0.0)
+            spread = self._parse_float_field(self.entry_spread.get(), "主隊讓分盤", required=True)
+            total = self._parse_float_field(self.entry_total.get(), "盤口大小分", default=None)
+            odds_val = self._parse_float_field(self.entry_odds.get(), "小數賠率", required=True)
+            assert spread is not None and odds_val is not None
+            if odds_val <= 1.0:
+                raise ValueError("小數賠率必須大於 1.00（例如 1.90）")
+
+            side_map = {"自動找價值方": "auto", "押主隊盤口": "home", "押客隊盤口": "away"}
+            bet_side = side_map.get(self.bet_side_var.get(), "auto")
+
+            bm = self._active_bookmaker_raw or {}
+            result = evaluate_from_game_dict(
+                self.selected_game,
+                home_b2b=self.home_b2b_var.get(),
+                away_b2b=self.away_b2b_var.get(),
+                home_injury_penalty=home_inj or 0.0,
+                away_injury_penalty=away_inj or 0.0,
+                market_spread=spread,
+                market_total=total,
+                decimal_odds=odds_val if use_manual_odds else None,
+                home_spread_odds=bm.get("home_spread_odds"),
+                away_spread_odds=bm.get("away_spread_odds"),
+                over_odds=bm.get("over_odds"),
+                under_odds=bm.get("under_odds"),
+                bet_side=bet_side,
+                odds_source=("手動輸入" if use_manual_odds else (self._active_bookmaker_name or "莊家即時賠率")),
+            )
+
+            # 若自動依方向切換了莊家雙邊賠率，同步更新輸入框讓使用者一眼看見實際採用賠率
+            if not use_manual_odds:
+                self._set_entry_value(self.entry_odds, f"{result.decimal_odds:.2f}")
+        except ValueError as exc:
+            self.lbl_calc_error.configure(text=f"輸入錯誤：{exc}")
+            return None
+        except Exception as exc:
+            logger.exception("計算過程發生例外: %s", exc)
+            self.lbl_calc_error.configure(text=f"計算失敗：{exc}")
+            return None
+
+        self.lbl_calc_error.configure(text="")
+        self._render_prediction_result(result)
+
+        if save_log:
+            g = self.selected_game
+            raw = g.get("raw") or {}
+            matchup_zh = f"{raw.get('away_short') or g.get('away_team')} @ {raw.get('home_short') or g.get('home_team')}"
+            self.db.save_analysis_log(
+                {
+                    "game_id": g.get("game_id", ""),
+                    "matchup": matchup_zh,
+                    "home_b2b": self.home_b2b_var.get(),
+                    "away_b2b": self.away_b2b_var.get(),
+                    "home_injury_penalty": abs(home_inj or 0.0),
+                    "away_injury_penalty": abs(away_inj or 0.0),
+                    "market_spread": result.market_spread,
+                    "market_total": result.market_total,
+                    "decimal_odds": result.decimal_odds,
+                    "predicted_margin": result.predicted_margin,
+                    "edge": result.edge,
+                    "win_probability": result.win_probability,
+                    "ev_percent": result.ev_percent,
+                    "kelly_fraction_pct": result.kelly_fraction_pct,
+                    "recommendation": result.recommendation,
+                }
+            )
+            self._set_status(
+                f"已完成試算並寫入分析紀錄：{matchup_zh}（{result.evaluated_side_label}，EV {result.ev_percent:+.2f}%）",
+                source=None,
+            )
+
+        return result
+
+    def _render_prediction_result(self, res: PredictionResult) -> None:
+        c = config.COLORS
+        g = self.selected_game or {}
+        raw = g.get("raw") or {}
+        home_short = str(raw.get("home_short") or g.get("home_team", "主隊"))
+
+        # 1. 預測分差
+        margin_val, margin_sub = self.metric_margin
+        margin_val.configure(text=f"{home_short} {res.predicted_margin:+.2f}", text_color=c["accent_yellow"])
+        margin_sub.configure(text=f"公平盤 {home_short} {res.predicted_spread:+.1f} ｜ 獨贏勝率 {res.home_ml_win_probability * 100:.1f}%")
+
+        # 2. Edge
+        edge_val, edge_sub = self.metric_edge
+        if res.is_notable_edge:
+            edge_color = c["positive_green"] if res.ev_percent > 0 else c["accent_yellow"]
+            edge_tag = "★ 值得關注 (> 2.0 分)"
+        elif res.edge > 0:
+            edge_color = c["text_primary"]
+            edge_tag = "優勢未達 2.0 分門檻"
+        else:
+            edge_color = c["negative_red"]
+            edge_tag = "劣於盤口（無價值）"
+        edge_val.configure(text=f"{res.edge:+.2f} 分", text_color=edge_color)
+        edge_sub.configure(text=f"{res.evaluated_side_label} ｜ {edge_tag}")
+
+        # 3. EV%
+        ev_val, ev_sub = self.metric_ev
+        ev_color = c["positive_green"] if res.ev_percent > 0 else c["negative_red"]
+        ev_val.configure(text=f"{res.ev_percent:+.2f}%", text_color=ev_color)
+        ev_sub.configure(text=f"勝率 {res.win_probability * 100:.1f}% ｜ 賠率 {res.decimal_odds:.2f} ({res.odds_source})")
+
+        # 4. 1/4 凱利注碼
+        kelly_val, kelly_sub = self.metric_kelly
+        if res.kelly_fraction_pct > 0:
+            kelly_val.configure(text=f"{res.kelly_fraction_pct:.2f}%", text_color=c["accent_yellow"])
+            kelly_sub.configure(text="建議資金比例（1/4 保守凱利）")
+        else:
+            kelly_val.configure(text="0.00%", text_color=c["negative_red"])
+            kelly_sub.configure(text="EV ≤ 0，建議觀望不下注")
+
+        # 綜合結論橫幅
+        if res.signal_level == "positive":
+            banner_border, rec_color = c["positive_green"], c["positive_green"]
+        elif res.signal_level == "warning":
+            banner_border, rec_color = c["accent_yellow"], c["accent_yellow"]
+        else:
+            banner_border, rec_color = c["negative_red"], c["negative_red"]
+
+        self.banner_frame.configure(border_color=banner_border)
+        self.lbl_recommendation.configure(
+            text=f"讓分盤結論：{res.recommendation}  →  {res.evaluated_side_label}（採用 {res.odds_source} 賠率 {res.decimal_odds:.2f}）",
+            text_color=rec_color,
+        )
+
+        # 大小分模型預測
+        if res.predicted_total is not None and res.total_edge is not None and res.total_ev_percent is not None:
+            t_color = c["positive_green"] if res.total_ev_percent > 0 else c["text_secondary"]
+            self.lbl_total_summary.configure(
+                text=(
+                    f"大小分模型：預測總分 {res.predicted_total:.1f} vs 盤口 {res.market_total:.1f}  →  "
+                    f"傾向 {res.total_side_label} ｜ 盤差 {res.total_edge:+.2f} 分 ｜ "
+                    f"勝率 {(res.total_win_probability or 0.5) * 100:.1f}% ｜ "
+                    f"EV {res.total_ev_percent:+.2f}% ｜ 1/4 凱利 {(res.total_kelly_pct or 0.0):.2f}%"
+                ),
+                text_color=t_color,
+            )
+        elif res.predicted_total is not None:
+            self.lbl_total_summary.configure(
+                text=f"大小分模型：依雙方場均得失分與疲勞推估總分 {res.predicted_total:.1f} 分（填入盤口大小分可計算大小分 EV%）",
+                text_color=c["text_secondary"],
+            )
+        else:
+            self.lbl_total_summary.configure(text="大小分模型：缺少場均得失分數據，無法估算總分。", text_color=c["text_muted"])
+
+        # 全因子拆解
+        alt_note = f"+海拔{res.altitude_adj:+.1f}" if res.altitude_adj else ""
+        self.lbl_breakdown.configure(
+            text=(
+                f"全因子拆解（{res.strength_method}）："
+                f"實力(主{res.home_strength:+.1f}/客{res.away_strength:+.1f}) ｜ "
+                f"主客分化{res.split_adj:+.2f} ｜ 連勝動能{res.momentum_adj:+.2f} ｜ "
+                f"主場{res.home_court_adj:+.1f}{alt_note} ｜ "
+                f"B2B(主{res.home_b2b_adj:+.1f}/客{res.away_b2b_adj:+.1f}) ｜ "
+                f"4天3戰{res.fatigue_3in4_adj:+.1f} ｜ 休兵差{res.rest_adj:+.2f} ｜ "
+                f"傷兵(主{res.home_injury_adj:+.1f}/客{res.away_injury_adj:+.1f})"
+            )
+        )
+
+    def _reset_result_cards(self, message: str) -> None:
+        c = config.COLORS
+        for val_lbl, sub_lbl in (self.metric_margin, self.metric_edge, self.metric_ev, self.metric_kelly):
+            val_lbl.configure(text="--", text_color=c["text_primary"])
+            sub_lbl.configure(text="--")
+        self.banner_frame.configure(border_color=c["border"])
+        self.lbl_recommendation.configure(text=message, text_color=c["text_secondary"])
+        self.lbl_total_summary.configure(text="大小分模型預測：--", text_color=c["text_muted"])
+        self.lbl_breakdown.configure(text="全因子模型拆解：--")
+
+    def _clear_matchup_view(self) -> None:
+        self.lbl_away_title.configure(text="客隊：--")
+        self.lbl_home_title.configure(text="主隊：--")
+        self.lbl_away_sub.configure(text="--")
+        self.lbl_home_sub.configure(text="--")
+        self.lbl_score_big.configure(text="VS")
+        self.lbl_live_status.configure(text="目前無賽程資料")
+        self.lbl_start_time.configure(text="--")
+        self.lbl_linescores.grid_remove()
+        for child in self.badges_frame.winfo_children():
+            child.destroy()
+        for child in self.bookmakers_frame.winfo_children():
+            child.destroy()
+        for lbl in self.away_stat_labels + self.home_stat_labels:
+            lbl.configure(text="--")
+        self._set_textbox_readonly(self.txt_injuries, "無資料。")
+        self._reset_result_cards("請點擊左側「更新今日即時比分」、「明日盤口賽程」或「模擬模式 (Demo)」。")
+
+    # ------------------------------------------------------------------
+    # 工具函式與狀態列
+    # ------------------------------------------------------------------
+    def _set_status(self, message: str, *, source: str | None) -> None:
+        c = config.COLORS
+        self.lbl_status.configure(text=message)
+        if source is None:
+            return
+
+        badge_styles = {
+            "espn_live": (" ESPN 即時 ", c["positive_green"], "#121212"),
+            "sqlite_cache": (" SQLite 快取 ", c["warning_amber"], "#121212"),
+            "demo": (" 模擬模式 ", c["accent_yellow"], "#121212"),
+            "loading": (" 更新中... ", c["accent_yellow"], "#121212"),
+            "empty": (" 離線無資料 ", c["negative_red"], "#FFFFFF"),
+            "init": (" 初始化 ", c["button_secondary"], c["accent_yellow"]),
+        }
+        text, bg, fg = badge_styles.get(source, (" 狀態 ", c["button_secondary"], c["text_primary"]))
+        self.lbl_source_badge.configure(text=text, fg_color=bg, text_color=fg)
+
+    @staticmethod
+    def _set_entry_value(entry: ctk.CTkEntry, value: str) -> None:
+        entry.delete(0, "end")
+        if value:
+            entry.insert(0, value)
+
+    @staticmethod
+    def _set_textbox_readonly(textbox: ctk.CTkTextbox, content: str) -> None:
+        textbox.configure(state="normal")
+        textbox.delete("1.0", "end")
+        textbox.insert("1.0", content)
+        textbox.configure(state="disabled")
+
+    @staticmethod
+    def _parse_float_field(
+        raw_text: str,
+        field_name: str,
+        *,
+        required: bool = False,
+        default: float | None = None,
+    ) -> float | None:
+        cleaned = raw_text.strip()
+        if not cleaned:
+            if required:
+                raise ValueError(f"「{field_name}」不可為空")
+            return default
+        try:
+            return float(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"「{field_name}」必須為數字（目前輸入：{cleaned}）") from exc
+
+    def _handle_tk_exception(self, exc_type: type[BaseException], exc_val: BaseException, exc_tb: Any) -> None:
+        logger.error("Tkinter UI 例外已被攔截", exc_info=(exc_type, exc_val, exc_tb))
+        try:
+            messagebox.showerror(
+                "操作異常提醒",
+                f"發生未預期錯誤（程式已保護不閃退）：\n{exc_val}",
+            )
+        except Exception:
+            pass
+
+
+def _format_streak_zh(streak_str: Any) -> str:
+    s = str(streak_str or "").strip().upper()
+    if len(s) >= 2 and s[0] == "W" and s[1:].isdigit():
+        return f"{s[1:]}連勝"
+    if len(s) >= 2 and s[0] == "L" and s[1:].isdigit():
+        return f"{s[1:]}連敗"
+    return "-"
