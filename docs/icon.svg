@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#121212"/>
+  <rect x="20" y="20" width="472" height="472" rx="96" fill="none" stroke="#FACC15" stroke-width="14"/>
+  <circle cx="256" cy="212" r="108" fill="none" stroke="#FACC15" stroke-width="18"/>
+  <path d="M148 212 H364 M256 104 V320 M176 138 C218 175 218 249 176 286 M336 138 C294 175 294 249 336 286" fill="none" stroke="#FACC15" stroke-width="12" stroke-linecap="round"/>
+  <text x="256" y="408" text-anchor="middle" font-family="Arial, sans-serif" font-weight="900" font-size="82" fill="#FFFFFF">EV+</text>
+</svg>

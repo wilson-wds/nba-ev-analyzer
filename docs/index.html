@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#121212" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="NBA運彩EV" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+  <title>NBA 即時比分與運彩 EV 分析儀</title>
+  <style>
+    :root {
+      --bg-main: #121212;
+      --bg-panel: #1a1a1a;
+      --bg-card: #222222;
+      --bg-input: #2b2b2b;
+      --border: #363636;
+      --yellow: #FACC15;
+      --yellow-dark: #EAB308;
+      --white: #FFFFFF;
+      --text-sec: #D4D4D8;
+      --text-muted: #9CA3AF;
+      --green: #22C55E;
+      --red: #EF4444;
+      --amber: #F59E0B;
+      --blue: #3B82F6;
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0;
+      background: var(--bg-main);
+      color: var(--white);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "Microsoft JhengHei", "Noto Sans TC", sans-serif;
+      min-height: 100%;
+    }
+
+    .topbar {
+      position: sticky; top: 0; z-index: 40;
+      background: rgba(18, 18, 18, 0.96);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: calc(10px + env(safe-area-inset-top)) 14px 10px;
+    }
+    .topbar-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      max-width: 720px; margin: 0 auto;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; }
+    .brand-title { font-size: 18px; font-weight: 800; color: var(--yellow); letter-spacing: 0.3px; }
+    .brand-ver {
+      font-size: 10px; font-weight: 700; color: #121212; background: var(--yellow);
+      padding: 2px 6px; border-radius: 999px;
+    }
+    .icon-actions { display: flex; align-items: center; gap: 6px; }
+    .icon-btn {
+      background: var(--bg-card); color: var(--white); border: 1px solid var(--border);
+      border-radius: 10px; height: 34px; padding: 0 10px; font-size: 12px; font-weight: 700;
+      display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
+    }
+    .icon-btn.active { border-color: var(--yellow); color: var(--yellow); }
+
+    .tabs {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+      max-width: 720px; margin: 10px auto 0;
+    }
+    .tab-btn {
+      background: var(--bg-card); color: var(--text-sec); border: 1px solid var(--border);
+      border-radius: 10px; padding: 9px 6px; font-size: 13px; font-weight: 700; cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--yellow); color: #121212; border-color: var(--yellow);
+    }
+
+    .container {
+      max-width: 720px; margin: 0 auto;
+      padding: 10px 12px calc(24px + env(safe-area-inset-bottom));
+    }
+
+    .status-strip {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      background: var(--bg-panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 8px 12px; margin-bottom: 10px; font-size: 12px; color: var(--text-sec);
+    }
+    .source-pill {
+      font-size: 11px; font-weight: 800; padding: 2px 8px; border-radius: 6px; white-space: nowrap;
+      background: var(--bg-input); color: var(--yellow);
+    }
+    .source-pill.live { background: var(--green); color: #121212; }
+    .source-pill.cache { background: var(--amber); color: #121212; }
+    .source-pill.demo { background: var(--yellow); color: #121212; }
+    .source-pill.empty { background: var(--red); color: #fff; }
+
+    .game-card {
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px;
+      padding: 13px 14px; margin-bottom: 10px; cursor: pointer;
+      transition: border-color 0.15s ease, transform 0.08s ease;
+    }
+    .game-card:active { transform: scale(0.99); border-color: var(--yellow); }
+    .game-card.live { border-color: var(--red); }
+
+    .gc-head {
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 11px; color: var(--text-muted); margin-bottom: 8px; gap: 8px;
+    }
+    .status-tag { font-weight: 800; padding: 2px 7px; border-radius: 6px; font-size: 11px; }
+    .status-tag.in { background: var(--red); color: #fff; }
+    .status-tag.post { background: #1e293b; color: var(--green); }
+    .status-tag.pre { background: var(--bg-input); color: var(--text-sec); }
+
+    .gc-teams { display: flex; flex-direction: column; gap: 6px; }
+    .team-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .team-left { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+    .role-tag { font-size: 10px; color: var(--text-muted); font-weight: 700; width: 16px; }
+    .team-name { font-size: 16px; font-weight: 800; color: var(--white); }
+    .team-rec { font-size: 11px; color: var(--text-muted); }
+    .team-score { font-size: 22px; font-weight: 900; color: var(--yellow); font-variant-numeric: tabular-nums; }
+    .team-score.muted { color: var(--text-muted); font-size: 14px; font-weight: 700; }
+
+    .gc-foot {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 6px; margin-top: 10px; padding-top: 8px; border-top: 1px solid #2f2f2f;
+    }
+    .badges { display: flex; flex-wrap: wrap; gap: 5px; }
+    .badge {
+      font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px;
+      background: var(--bg-input); color: var(--text-sec);
+    }
+    .badge.red { background: rgba(239, 68, 68, 0.22); color: #FCA5A5; border: 1px solid rgba(239, 68, 68, 0.45); }
+    .badge.yellow { background: rgba(250, 204, 21, 0.18); color: var(--yellow); border: 1px solid rgba(250, 204, 21, 0.45); }
+    .badge.green { background: rgba(34, 197, 94, 0.2); color: #4ADE80; border: 1px solid rgba(34, 197, 94, 0.45); }
+    .badge.blue { background: rgba(59, 130, 246, 0.2); color: #93C5FD; border: 1px solid rgba(59, 130, 246, 0.45); }
+
+    .detail-view { display: none; }
+    .detail-view.open { display: block; }
+    .list-view.hidden { display: none; }
+
+    .detail-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      margin-bottom: 10px;
+    }
+    .back-btn {
+      background: var(--bg-card); color: var(--yellow); border: 1px solid var(--yellow);
+      border-radius: 10px; padding: 7px 14px; font-size: 13px; font-weight: 800; cursor: pointer;
+    }
+
+    .card {
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px;
+      padding: 14px; margin-bottom: 10px;
+    }
+    .card-title {
+      font-size: 14px; font-weight: 800; color: var(--yellow); margin: 0 0 10px;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+
+    .sb-grid {
+      display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 8px;
+      text-align: center; background: var(--bg-panel); border-radius: 12px; padding: 12px 8px;
+    }
+    .sb-team { font-size: 15px; font-weight: 800; }
+    .sb-sub { font-size: 11px; color: var(--text-muted); margin-top: 3px; }
+    .sb-score { font-size: 28px; font-weight: 900; color: var(--yellow); letter-spacing: 1px; }
+    .sb-status { font-size: 11px; font-weight: 800; margin-top: 2px; }
+
+    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 7px 6px; text-align: center; border-bottom: 1px solid #2d2d2d; white-space: nowrap; }
+    th { color: var(--yellow); font-weight: 700; font-size: 11px; }
+    td.left, th.left { text-align: left; }
+
+    .bm-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      background: var(--bg-panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px; margin-bottom: 6px;
+    }
+    .bm-row.best { border-color: var(--green); background: #19261c; }
+    .bm-info { min-width: 0; }
+    .bm-name { font-size: 13px; font-weight: 800; color: var(--white); }
+    .bm-sub { font-size: 11px; color: var(--text-sec); margin-top: 2px; }
+    .bm-right { text-align: right; display: flex; align-items: center; gap: 8px; }
+    .bm-ev { font-size: 14px; font-weight: 900; }
+    .mini-btn {
+      background: var(--yellow); color: #121212; border: none; border-radius: 8px;
+      padding: 6px 10px; font-size: 12px; font-weight: 800; cursor: pointer;
+    }
+    .mini-btn.sec {
+      background: var(--bg-input); color: var(--yellow); border: 1px solid var(--border);
+    }
+
+    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 11px; color: var(--text-sec); font-weight: 700; }
+    .field input {
+      width: 100%; background: var(--bg-input); color: var(--white);
+      border: 1px solid var(--border); border-radius: 10px; padding: 10px;
+      font-size: 15px; font-weight: 700; outline: none;
+    }
+    .field input:focus { border-color: var(--yellow); }
+
+    .toggle-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+    .check-pill {
+      display: flex; align-items: center; gap: 8px;
+      background: var(--bg-panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 9px 10px; font-size: 12px; font-weight: 700; cursor: pointer;
+    }
+    .check-pill input { width: 17px; height: 17px; accent-color: var(--yellow); }
+
+    .seg-group { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 10px 0; }
+    .seg-btn {
+      background: var(--bg-input); color: var(--text-sec); border: 1px solid var(--border);
+      border-radius: 10px; padding: 9px 4px; font-size: 12px; font-weight: 800; cursor: pointer;
+    }
+    .seg-btn.active { background: #A16207; color: var(--white); border-color: var(--yellow); }
+
+    .cta-btn {
+      width: 100%; background: var(--yellow); color: #121212; border: none;
+      border-radius: 12px; padding: 13px; font-size: 15px; font-weight: 900;
+      cursor: pointer; margin-top: 6px;
+    }
+    .cta-btn:active { background: var(--yellow-dark); }
+
+    .metrics-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+    .metric-box {
+      background: var(--bg-panel); border: 1px solid var(--border);
+      border-radius: 12px; padding: 10px 12px;
+    }
+    .m-label { font-size: 11px; color: var(--text-muted); font-weight: 700; }
+    .m-val { font-size: 20px; font-weight: 900; margin: 3px 0; }
+    .m-sub { font-size: 11px; color: var(--text-sec); }
+
+    .banner {
+      margin-top: 10px; background: var(--bg-panel); border: 1px solid var(--border);
+      border-radius: 12px; padding: 12px;
+    }
+    .banner.positive { border-color: var(--green); }
+    .banner.warning { border-color: var(--yellow); }
+    .banner.negative { border-color: var(--red); }
+    .banner-main { font-size: 14px; font-weight: 900; }
+    .banner-total { font-size: 12px; font-weight: 700; margin-top: 6px; color: var(--text-sec); }
+    .banner-break { font-size: 11px; color: var(--text-muted); margin-top: 6px; line-height: 1.5; }
+
+    .inj-list {
+      max-height: 130px; overflow-y: auto; background: var(--bg-panel);
+      border-radius: 10px; padding: 8px 10px; font-size: 12px; color: var(--text-sec); line-height: 1.6;
+    }
+    .adv-box {
+      background: var(--bg-panel); border-radius: 10px; padding: 9px 10px;
+      font-size: 12px; color: var(--text-sec); line-height: 1.6; margin-top: 8px;
+    }
+    .err-msg { color: var(--red); font-size: 12px; font-weight: 700; margin-top: 8px; }
+    .loading-box { text-align: center; padding: 36px 12px; color: var(--text-muted); font-size: 14px; }
+
+    .modal-backdrop {
+      display: none; position: fixed; inset: 0; z-index: 80;
+      background: rgba(0, 0, 0, 0.72); align-items: center; justify-content: center; padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%; max-width: 440px; background: var(--bg-card);
+      border: 1px solid var(--yellow); border-radius: 16px; padding: 18px;
+    }
+    .modal h3 { margin: 0 0 8px; color: var(--yellow); font-size: 16px; }
+    .modal p { margin: 0 0 12px; font-size: 12px; color: var(--text-sec); line-height: 1.6; }
+    .modal-actions { display: flex; gap: 8px; margin-top: 14px; }
+    .modal-actions button { flex: 1; }
+    .footer-note {
+      text-align: center; font-size: 11px; color: var(--text-muted);
+      margin-top: 14px; padding-bottom: 10px;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-row">
+      <div class="brand">
+        <span class="brand-title">NBA 運彩分析儀</span>
+        <span class="brand-ver">v2.0</span>
+      </div>
+      <div class="icon-actions">
+        <button id="btnAutoRefresh" class="icon-btn" onclick="toggleAutoRefresh()">⏱ 60s自動</button>
+        <button class="icon-btn" onclick="openSettings()">⚙ 莊家</button>
+        <button class="icon-btn" onclick="loadGames(currentMode, true)">↻ 刷新</button>
+      </div>
+    </div>
+    <div class="tabs">
+      <button class="tab-btn active" data-mode="today" onclick="switchMode('today')">今日即時比分</button>
+      <button class="tab-btn" data-mode="tomorrow" onclick="switchMode('tomorrow')">明日盤口賽程</button>
+      <button class="tab-btn" data-mode="demo" onclick="switchMode('demo')">模擬模式</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="status-strip">
+      <span id="sourcePill" class="source-pill">初始化</span>
+      <span id="statusText" style="flex:1">準備連線載入 NBA 即時比分與賠率...</span>
+    </div>
+
+    <section id="listView" class="list-view">
+      <div id="gamesList" class="loading-box">正在同步 ESPN 即時比分、盤口與進階數據...</div>
+    </section>
+
+    <section id="detailView" class="detail-view">
+      <div class="detail-bar">
+        <button class="back-btn" onclick="closeDetail()">← 返回賽程列表</button>
+        <span id="detailStartTime" style="font-size:11px;color:var(--text-muted)"></span>
+      </div>
+
+      <div class="card">
+        <div class="sb-grid">
+          <div>
+            <div id="dAwayName" class="sb-team">--</div>
+            <div id="dAwaySub" class="sb-sub">--</div>
+          </div>
+          <div>
+            <div id="dScoreBig" class="sb-score">VS</div>
+            <div id="dLiveStatus" class="sb-status">--</div>
+          </div>
+          <div>
+            <div id="dHomeName" class="sb-team">--</div>
+            <div id="dHomeSub" class="sb-sub">--</div>
+          </div>
+        </div>
+
+        <div id="linescoreWrap" class="table-wrap" style="margin-top:10px;display:none;"></div>
+        <div id="dBadges" class="badges" style="margin-top:10px;"></div>
+
+        <div class="table-wrap" style="margin-top:10px;">
+          <table>
+            <thead>
+              <tr>
+                <th class="left">球隊</th>
+                <th>總戰績</th>
+                <th>主/客</th>
+                <th>近10場</th>
+                <th>得分</th>
+                <th>失分</th>
+                <th>淨勝</th>
+                <th>氣勢/休兵</th>
+              </tr>
+            </thead>
+            <tbody id="dStatsBody"></tbody>
+          </table>
+        </div>
+
+        <div id="dAdvanced" class="adv-box">正在載入進階攻防數據...</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span id="dInjTitle">傷病情報摘要</span>
+          <button class="mini-btn sec" onclick="applyInjurySuggestion()">套用建議扣分</button>
+        </div>
+        <div id="dInjList" class="inj-list">無傷病資料。</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>國際莊家即時盤口與 EV%</span>
+          <span id="dOddsHint" style="font-size:11px;color:var(--text-muted);font-weight:500;"></span>
+        </div>
+        <div id="dBookmakers"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>變數微調與期望值精算機</span></div>
+
+        <div class="toggle-row">
+          <label class="check-pill">
+            <input type="checkbox" id="chkHomeB2B" onchange="recalculate(false, false)" />
+            <span>主隊 B2B (-1.5)</span>
+          </label>
+          <label class="check-pill">
+            <input type="checkbox" id="chkAwayB2B" onchange="recalculate(false, false)" />
+            <span>客隊 B2B (-2.5)</span>
+          </label>
+        </div>
+
+        <div class="form-grid" style="margin-bottom:10px;">
+          <div class="field">
+            <label>主隊傷兵扣分（分）</label>
+            <input id="inpHomeInj" type="number" step="0.5" value="0.0" inputmode="decimal" />
+          </div>
+          <div class="field">
+            <label>客隊傷兵扣分（分）</label>
+            <input id="inpAwayInj" type="number" step="0.5" value="0.0" inputmode="decimal" />
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label>主隊讓分盤（主讓負/受讓正）</label>
+            <input id="inpSpread" type="number" step="0.5" placeholder="-5.5" inputmode="decimal" />
+          </div>
+          <div class="field">
+            <label>小數賠率（自動帶莊家）</label>
+            <input id="inpOdds" type="number" step="0.01" value="1.90" inputmode="decimal" />
+          </div>
+        </div>
+
+        <div class="field" style="margin-top:8px;">
+          <label>盤口大小分（選填，如 226.5）</label>
+          <input id="inpTotal" type="number" step="0.5" placeholder="選填" inputmode="decimal" />
+        </div>
+
+        <div class="seg-group">
+          <button class="seg-btn active" data-side="auto" onclick="setBetSide('auto')">自動找價值方</button>
+          <button class="seg-btn" data-side="home" onclick="setBetSide('home')">押主隊盤口</button>
+          <button class="seg-btn" data-side="away" onclick="setBetSide('away')">押客隊盤口</button>
+        </div>
+
+        <button class="cta-btn" onclick="recalculate(true, true)">即時計算並寫入紀錄</button>
+        <div id="calcError" class="err-msg"></div>
+
+        <div class="metrics-grid">
+          <div class="metric-box">
+            <div class="m-label">預測分差（主 - 客）</div>
+            <div id="mMargin" class="m-val" style="color:var(--yellow)">--</div>
+            <div id="mMarginSub" class="m-sub">--</div>
+          </div>
+          <div class="metric-box">
+            <div class="m-label">盤口價值差（Edge）</div>
+            <div id="mEdge" class="m-val">--</div>
+            <div id="mEdgeSub" class="m-sub">--</div>
+          </div>
+          <div class="metric-box">
+            <div class="m-label">模型勝率 / 期望值 EV%</div>
+            <div id="mEv" class="m-val">--</div>
+            <div id="mEvSub" class="m-sub">--</div>
+          </div>
+          <div class="metric-box">
+            <div class="m-label">1/4 凱利建議注碼</div>
+            <div id="mKelly" class="m-val" style="color:var(--yellow)">--</div>
+            <div id="mKellySub" class="m-sub">--</div>
+          </div>
+        </div>
+
+        <div id="resultBanner" class="banner">
+          <div id="bRec" class="banner-main">填入盤口讓分與賠率後點擊即時計算。</div>
+          <div id="bTotal" class="banner-total">大小分模型預測：--</div>
+          <div id="bBreak" class="banner-break">全因子模型拆解：--</div>
+        </div>
+      </div>
+    </section>
+
+    <div class="footer-note">NBA 運彩分析儀 v2.0（GitHub Pages 永久版）｜數據模型僅供機率分析參考</div>
+  </main>
+
+  <div id="settingsModal" class="modal-backdrop">
+    <div class="modal">
+      <h3>多莊家即時賠率設定（Bet365 等）</h3>
+      <p>
+        • 免設定即自動使用 <b>ESPN / DraftKings</b> 即時讓分與小數賠率。<br />
+        • 若要同時比價 <b>Bet365、Pinnacle、FanDuel、BetMGM</b>，可於 <code>the-odds-api.com</code> 申請免費 API Key（每月 500 次免費）填入下方（僅儲存在你的手機瀏覽器本機）。
+      </p>
+      <div class="field">
+        <label>The Odds API Key（留空則僅使用內建免費盤口）</label>
+        <input id="inpApiKey" type="text" placeholder="貼上 API Key..." />
+      </div>
+      <div id="settingsStatus" style="font-size:11px;color:var(--yellow);margin-top:6px;"></div>
+      <div class="modal-actions">
+        <button class="cta-btn" style="margin-top:0;padding:10px;" onclick="saveSettings()">儲存並更新</button>
+        <button class="icon-btn" style="justify-content:center;height:40px;" onclick="closeSettings()">關閉</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
