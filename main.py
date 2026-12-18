@@ -1,4 +1,4 @@
-"""NBA 賽前情報抓取與運彩分析桌面版進入點。"""
+"""NBA 賽前情報抓取與運彩分析桌面版進入點（含一機一碼授權閘門）。"""
 
 from __future__ import annotations
 
@@ -8,8 +8,10 @@ from tkinter import messagebox
 
 import config
 from database import DatabaseManager
+from license_manager import load_saved_license_status
 from scrapers.nba_fetcher import NBAFetcher
 from ui.app_window import NBAAnalyzerApp
+from ui.license_dialog import LicenseActivationWindow
 
 
 def setup_logging() -> None:
@@ -51,8 +53,23 @@ def main() -> None:
     _install_global_excepthook()
 
     db = DatabaseManager()
+
+    # 一機一碼授權閘門：未授權或到期時先進入啟用視窗，通過驗章才開啟主程式
+    lic_status = load_saved_license_status(db, check_network_time=True)
+    if not lic_status.valid:
+        gate = LicenseActivationWindow(db=db, initial_status=lic_status)
+        gate.mainloop()
+        if gate.activated_status is None or not gate.activated_status.valid:
+            return
+        lic_status = gate.activated_status
+
     fetcher = NBAFetcher(db=db)
-    app = NBAAnalyzerApp(db=db, fetcher=fetcher, auto_fetch_on_start=True)
+    app = NBAAnalyzerApp(
+        db=db,
+        fetcher=fetcher,
+        auto_fetch_on_start=True,
+        license_status=lic_status,
+    )
     app.mainloop()
 
 

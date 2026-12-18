@@ -29,7 +29,9 @@ from engine.predictor import (
     evaluate_bookmakers,
     evaluate_from_game_dict,
 )
+from license_manager import LicenseStatus, load_saved_license_status
 from scrapers.nba_fetcher import FetchResult, NBAFetcher, localize_game_dict
+from ui.license_dialog import LicenseInfoDialog
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +48,7 @@ class NBAAnalyzerApp(ctk.CTk):
         fetcher: NBAFetcher | None = None,
         *,
         auto_fetch_on_start: bool = True,
+        license_status: LicenseStatus | None = None,
     ) -> None:
         super().__init__()
 
@@ -54,6 +57,7 @@ class NBAAnalyzerApp(ctk.CTk):
 
         self.db = db or DatabaseManager()
         self.fetcher = fetcher or NBAFetcher(db=self.db)
+        self.license_status = license_status
 
         self.games: list[dict[str, Any]] = []
         self.selected_game: dict[str, Any] | None = None
@@ -89,6 +93,8 @@ class NBAAnalyzerApp(ctk.CTk):
 
         if auto_fetch_on_start:
             self.after(250, lambda: self.start_fetch_games(date_yyyymmdd=None, use_demo=False))
+        if self.license_status is not None:
+            self.after(600_000, self._periodic_license_check)
 
     # ------------------------------------------------------------------
     # 主佈局建構
@@ -788,8 +794,48 @@ class NBAAnalyzerApp(ctk.CTk):
             progress_color=c["accent_yellow"],
             fg_color=c["bg_input"],
         )
-        self.progress_bar.grid(row=0, column=2, padx=(8, 14), pady=5)
+        self.progress_bar.grid(row=0, column=2, padx=(8, 8), pady=5)
         self.progress_bar.grid_remove()
+
+        lic_text = self.license_status.summary_badge() if self.license_status else "授權管理"
+        self.btn_license_badge = ctk.CTkButton(
+            bar,
+            text=lic_text,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            fg_color=c["button_secondary"],
+            hover_color=c["button_secondary_hover"],
+            text_color=c["accent_yellow"],
+            height=24,
+            width=165,
+            command=self._open_license_info,
+        )
+        self.btn_license_badge.grid(row=0, column=3, padx=(4, 12), pady=5)
+
+    def _open_license_info(self) -> None:
+        status = self.license_status or load_saved_license_status(self.db, check_network_time=False)
+        LicenseInfoDialog(
+            self,
+            db=self.db,
+            current_status=status,
+            on_updated=self._on_license_updated,
+        )
+
+    def _on_license_updated(self, new_status: LicenseStatus) -> None:
+        self.license_status = new_status
+        self.btn_license_badge.configure(text=new_status.summary_badge())
+        self._set_status(f"授權已更新：{new_status.reason}", source=None)
+
+    def _periodic_license_check(self) -> None:
+        if self.license_status is None:
+            return
+        st = load_saved_license_status(self.db, check_network_time=False)
+        if not st.valid:
+            messagebox.showwarning("授權已到期", f"{st.reason}\n\n請點擊「確定」關閉並重新輸入續約憑證。")
+            self.destroy()
+            return
+        self.license_status = st
+        self.btn_license_badge.configure(text=st.summary_badge())
+        self.after(600_000, self._periodic_license_check)
 
     # ------------------------------------------------------------------
     # 多莊家 API Key 設定彈窗（支援 Bet365 / Pinnacle / FanDuel / BetMGM）

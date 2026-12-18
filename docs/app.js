@@ -27,7 +27,210 @@ const CFG = {
   ESPN_SUMMARY: "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary",
   THE_ODDS_API: "https://api.the-odds-api.com/v4/sports/basketball_nba/odds",
   PREFERRED_BOOKS: ["bet365", "pinnacle", "draftkings", "fanduel", "betmgm", "williamhill_us", "caesars", "bovada"],
+  // ECDSA P-256 公開金鑰（僅供驗章，無法簽發憑證）
+  PUBLIC_KEY_B64: "BEaT5J60EdRLrls4PtC4KCVEcxIj9seBF1lyJSoRRcZJ05f9XrlWCF//Kw5aVaMIxRiyok03lgjWppDStifFXgs=",
 };
+
+// =========================================================================
+// 一機一碼授權模組（ECDSA P-256 Web Crypto 驗章 + 網路對時防調錶）
+// =========================================================================
+let currentLicenseStatus = null;
+let _importedPubKey = null;
+
+function getOrCreateMobileDeviceCode() {
+  let code = (localStorage.getItem("nba_device_code_v1") || "").trim().toUpperCase();
+  if (/^MOB-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/.test(code)) return code;
+  const buf = new Uint8Array(6);
+  crypto.getRandomValues(buf);
+  const hex = Array.from(buf).map(b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+  code = `MOB-${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}`;
+  try { localStorage.setItem("nba_device_code_v1", code); } catch {}
+  return code;
+}
+
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return arr;
+}
+
+function b64UrlToBytes(seg) {
+  const std = seg.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = std + "=".repeat((4 - (std.length % 4)) % 4);
+  return b64ToBytes(padded);
+}
+
+async function getVerifyPublicKey() {
+  if (_importedPubKey) return _importedPubKey;
+  const raw = b64ToBytes(CFG.PUBLIC_KEY_B64);
+  _importedPubKey = await crypto.subtle.importKey(
+    "raw", raw, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]
+  );
+  return _importedPubKey;
+}
+
+async function fetchNetworkUtcSec() {
+  try {
+    const d = await fetchJson(CFG.ESPN_INJURIES, 4500);
+    if (d && d.timestamp) {
+      const ms = Date.parse(d.timestamp);
+      if (!Number.isNaN(ms)) return Math.floor(ms / 1000);
+    }
+  } catch {}
+  return null;
+}
+
+function formatTsTw(ts) {
+  if (!ts) return "永久有效";
+  const tw = new Date((ts + 8 * 3600) * 1000);
+  const p = n => String(n).padStart(2, "0");
+  return `${tw.getUTCFullYear()}-${p(tw.getUTCMonth() + 1)}-${p(tw.getUTCDate())} ${p(tw.getUTCHours())}:${p(tw.getUTCMinutes())}`;
+}
+
+async function verifyLicenseTokenClient(token, checkNetwork = true) {
+  const myCode = getOrCreateMobileDeviceCode();
+  const clean = String(token || "").replace(/\s+/g, "");
+  if (!clean) return { valid: false, machine_code: myCode, reason: "尚未啟用授權，請貼上賣家簽發的授權憑證。" };
+
+  const parts = clean.split(".");
+  if (parts.length !== 3 || parts[0] !== "NBA1") {
+    return { valid: false, machine_code: myCode, reason: "授權憑證格式不正確（必須以 NBA1. 開頭）。" };
+  }
+
+  let payloadBytes, sigBytes;
+  try {
+    payloadBytes = b64UrlToBytes(parts[1]);
+    sigBytes = b64UrlToBytes(parts[2]);
+    if (sigBytes.length !== 64) throw new Error("sig len");
+  } catch {
+    return { valid: false, machine_code: myCode, reason: "授權憑證編碼損毀，請確認是否複製完整。" };
+  }
+
+  try {
+    const pubKey = await getVerifyPublicKey();
+    const ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, pubKey, sigBytes, payloadBytes);
+    if (!ok) return { valid: false, machine_code: myCode, reason: "授權憑證無效或已被竄改（數位簽章驗證失敗）。" };
+  } catch {
+    return { valid: false, machine_code: myCode, reason: "瀏覽器安全驗章失敗，請確認使用 HTTPS 網址開啟。" };
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(payloadBytes));
+  } catch {
+    return { valid: false, machine_code: myCode, reason: "憑證內容解析失敗。" };
+  }
+
+  const boundCode = String(payload.m || "").trim().toUpperCase();
+  if (boundCode !== myCode) {
+    return { valid: false, machine_code: myCode, reason: `此憑證已綁定其他裝置（${boundCode}），無法於此手機（${myCode}）使用。` };
+  }
+
+  const expTs = Number(payload.exp || 0);
+  const localTs = Math.floor(Date.now() / 1000);
+  const netTs = checkNetwork ? await fetchNetworkUtcSec() : null;
+  const hwmTs = Number(localStorage.getItem("nba_license_hwm_ts") || "0") || 0;
+
+  let effectiveNow, timeSource;
+  if (netTs !== null) {
+    effectiveNow = Math.max(netTs, hwmTs);
+    timeSource = "網路對時";
+  } else {
+    if (hwmTs > 0 && localTs < hwmTs - 300) {
+      return { valid: false, machine_code: myCode, reason: "偵測到手機系統時間異常倒退，請校正時間並保持網路連線。" };
+    }
+    effectiveNow = Math.max(localTs, hwmTs);
+    timeSource = "本機校驗";
+  }
+  if (effectiveNow > hwmTs) {
+    try { localStorage.setItem("nba_license_hwm_ts", String(effectiveNow)); } catch {}
+  }
+
+  if (expTs === 0) {
+    return { valid: true, machine_code: myCode, expires_ts: 0, expires_at_tw: "永久有效", remaining_days: null, note: payload.note || "", time_source: timeSource, badge: "🔑 永久版" };
+  }
+  const expStr = formatTsTw(expTs);
+  if (effectiveNow > expTs) {
+    return { valid: false, machine_code: myCode, expires_ts: expTs, expires_at_tw: expStr, reason: `授權已於 ${expStr}（台灣時間）到期，請聯繫賣家續約取得新憑證。` };
+  }
+  const remDays = Math.max(0, Math.ceil((expTs - effectiveNow) / 86400));
+  return { valid: true, machine_code: myCode, expires_ts: expTs, expires_at_tw: expStr, remaining_days: remDays, note: payload.note || "", time_source: timeSource, badge: `🔑 剩${remDays}天` };
+}
+
+function copyDeviceCode(statusElId) {
+  const code = getOrCreateMobileDeviceCode();
+  const el = document.getElementById(statusElId);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(code).then(() => {
+      if (el) { el.style.color = "var(--green)"; el.textContent = `✓ 已複製裝置碼 ${code}，請貼給賣家開通期限！`; }
+    }).catch(() => fallbackCopy(code, el));
+  } else {
+    fallbackCopy(code, el);
+  }
+}
+
+function fallbackCopy(text, el) {
+  const ta = document.createElement("textarea");
+  ta.value = text; document.body.appendChild(ta); ta.select();
+  try { document.execCommand("copy"); } catch {}
+  document.body.removeChild(ta);
+  if (el) { el.style.color = "var(--green)"; el.textContent = `✓ 已複製裝置碼 ${text}，請貼給賣家！`; }
+}
+
+async function handleActivateLicense(inputId, statusElId) {
+  const token = (document.getElementById(inputId).value || "").trim();
+  const stEl = document.getElementById(statusElId);
+  stEl.style.color = "var(--yellow)";
+  stEl.textContent = "正在進行數位簽章與網路時間驗證...";
+  const res = await verifyLicenseTokenClient(token, true);
+  if (res.valid) {
+    try { localStorage.setItem("nba_license_token_v1", token.replace(/\s+/g, "")); } catch {}
+    currentLicenseStatus = res;
+    document.getElementById("licenseGate").classList.add("unlocked");
+    document.getElementById("btnLicensePill").textContent = res.badge;
+    closeLicenseModal();
+    if (!gamesData.length) loadGames(currentMode);
+  } else {
+    stEl.style.color = "var(--red)";
+    stEl.textContent = `✗ ${res.reason}`;
+  }
+}
+
+function openLicenseModal() {
+  const modal = document.getElementById("licenseModal");
+  modal.classList.add("open");
+  const st = currentLicenseStatus || { machine_code: getOrCreateMobileDeviceCode(), expires_at_tw: "--", note: "", time_source: "" };
+  const noteHtml = st.note ? `<br/>買家備註：<b>${st.note}</b>` : "";
+  const remHtml = st.remaining_days != null ? `（剩餘 ${st.remaining_days} 天）` : "";
+  document.getElementById("licModalInfo").innerHTML =
+    `裝置識別碼：<b>${st.machine_code}</b><br/>有效期限：<b>${st.expires_at_tw}</b> ${remHtml}<br/>驗證方式：${st.time_source || "已驗證"}${noteHtml}`;
+  document.getElementById("modalTokenInput").value = "";
+  document.getElementById("licModalStatus").textContent = "";
+}
+function closeLicenseModal() { document.getElementById("licenseModal").classList.remove("open"); }
+
+async function bootstrapAppWithLicense() {
+  const code = getOrCreateMobileDeviceCode();
+  document.getElementById("gateMachineCode").textContent = code;
+  const saved = localStorage.getItem("nba_license_token_v1") || "";
+  const stEl = document.getElementById("gateLicStatus");
+  if (saved) {
+    stEl.style.color = "var(--yellow)";
+    stEl.textContent = "正在驗證已儲存之授權憑證...";
+  }
+  const res = await verifyLicenseTokenClient(saved, true);
+  if (res.valid) {
+    currentLicenseStatus = res;
+    document.getElementById("licenseGate").classList.add("unlocked");
+    document.getElementById("btnLicensePill").textContent = res.badge;
+    loadGames("today");
+  } else {
+    document.getElementById("licenseGate").classList.remove("unlocked");
+    stEl.style.color = saved ? "var(--red)" : "var(--amber)";
+    stEl.textContent = res.reason;
+  }
+}
 
 const TEAM_BY_ABBR = {
   ATL: ["亞特蘭大老鷹", "老鷹", "ATL"], BOS: ["波士頓塞爾提克", "塞爾提克", "BOS"],
@@ -1102,4 +1305,4 @@ function saveSettings() {
   loadGames(currentMode);
 }
 
-loadGames("today");
+bootstrapAppWithLicense();

@@ -270,9 +270,67 @@
       text-align: center; font-size: 11px; color: var(--text-muted);
       margin-top: 14px; padding-bottom: 10px;
     }
+
+    /* 一機一碼全螢幕授權閘門 */
+    .lic-gate {
+      position: fixed; inset: 0; z-index: 200;
+      background: var(--bg-main);
+      overflow-y: auto;
+      padding: calc(20px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom));
+      display: flex; align-items: center; justify-content: center;
+    }
+    .lic-gate.unlocked { display: none; }
+    .lic-card {
+      width: 100%; max-width: 440px;
+      background: var(--bg-card); border: 1px solid var(--yellow);
+      border-radius: 18px; padding: 20px;
+    }
+    .lic-title { font-size: 20px; font-weight: 900; color: var(--yellow); margin: 0 0 6px; }
+    .lic-desc { font-size: 12px; color: var(--text-sec); line-height: 1.6; margin: 0 0 14px; }
+    .lic-code-box {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      background: var(--bg-panel); border: 1px solid var(--yellow);
+      border-radius: 12px; padding: 12px 14px; margin-bottom: 14px;
+    }
+    .lic-code {
+      font-family: Consolas, monospace; font-size: 17px; font-weight: 900;
+      color: var(--yellow); letter-spacing: 0.6px; word-break: break-all;
+    }
+    .lic-textarea {
+      width: 100%; min-height: 88px; resize: vertical;
+      background: var(--bg-input); color: var(--white);
+      border: 1px solid var(--border); border-radius: 12px; padding: 10px;
+      font-family: Consolas, monospace; font-size: 12px; outline: none;
+    }
+    .lic-textarea:focus { border-color: var(--yellow); }
+    .lic-status { font-size: 12px; font-weight: 700; margin-top: 8px; line-height: 1.5; }
+    .lic-pill {
+      display: inline-flex; align-items: center; gap: 4px;
+      background: rgba(250, 204, 21, 0.14); color: var(--yellow);
+      border: 1px solid rgba(250, 204, 21, 0.4); border-radius: 8px;
+      padding: 4px 8px; font-size: 11px; font-weight: 800; cursor: pointer;
+    }
   </style>
 </head>
 <body>
+  <!-- 一機一碼授權啟用閘門 -->
+  <div id="licenseGate" class="lic-gate">
+    <div class="lic-card">
+      <div class="lic-title">NBA 運彩分析儀 — 授權啟用</div>
+      <p class="lic-desc">
+        本服務採<b>一機一碼防偽憑證</b>保護。請先複製下方專屬裝置碼傳給賣家開通期限，再貼上賣家簽發的授權憑證即可解鎖使用。
+      </p>
+      <div style="font-size:12px;font-weight:800;margin-bottom:6px;">步驟 1：你的手機專屬裝置識別碼</div>
+      <div class="lic-code-box">
+        <span id="gateMachineCode" class="lic-code">MOB-....</span>
+        <button class="mini-btn" onclick="copyDeviceCode('gateLicStatus')">一鍵複製</button>
+      </div>
+      <div style="font-size:12px;font-weight:800;margin-bottom:6px;">步驟 2：貼上賣家簽發的授權憑證（NBA1.開頭）</div>
+      <textarea id="gateTokenInput" class="lic-textarea" placeholder="貼上 NBA1.xxxxx.xxxxx 授權憑證..."></textarea>
+      <div id="gateLicStatus" class="lic-status" style="color:var(--amber);">尚未啟用授權，請輸入憑證。</div>
+      <button class="cta-btn" style="margin-top:12px;" onclick="handleActivateLicense('gateTokenInput', 'gateLicStatus')">立即啟用授權</button>
+    </div>
+  </div>
   <header class="topbar">
     <div class="topbar-row">
       <div class="brand">
@@ -280,9 +338,10 @@
         <span class="brand-ver">v2.0</span>
       </div>
       <div class="icon-actions">
-        <button id="btnAutoRefresh" class="icon-btn" onclick="toggleAutoRefresh()">⏱ 60s自動</button>
+        <button id="btnLicensePill" class="lic-pill" onclick="openLicenseModal()">🔑 授權</button>
+        <button id="btnAutoRefresh" class="icon-btn" onclick="toggleAutoRefresh()">⏱ 60s</button>
         <button class="icon-btn" onclick="openSettings()">⚙ 莊家</button>
-        <button class="icon-btn" onclick="loadGames(currentMode, true)">↻ 刷新</button>
+        <button class="icon-btn" onclick="loadGames(currentMode, true)">↻</button>
       </div>
     </div>
     <div class="tabs">
@@ -463,6 +522,26 @@
       <div class="modal-actions">
         <button class="cta-btn" style="margin-top:0;padding:10px;" onclick="saveSettings()">儲存並更新</button>
         <button class="icon-btn" style="justify-content:center;height:40px;" onclick="closeSettings()">關閉</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 授權狀態與續約彈窗 -->
+  <div id="licenseModal" class="modal-backdrop">
+    <div class="modal">
+      <h3>一機一碼授權狀態與續約</h3>
+      <p id="licModalInfo" style="background:var(--bg-panel);padding:10px;border-radius:10px;"></p>
+      <div style="margin-bottom:10px;">
+        <button class="mini-btn sec" onclick="copyDeviceCode('licModalStatus')">複製裝置碼（續約傳給賣家）</button>
+      </div>
+      <div class="field">
+        <label>更換／貼上續約新憑證（NBA1.開頭）：</label>
+        <textarea id="modalTokenInput" class="lic-textarea" style="min-height:68px;" placeholder="貼上新憑證..."></textarea>
+      </div>
+      <div id="licModalStatus" class="lic-status" style="color:var(--yellow);"></div>
+      <div class="modal-actions">
+        <button class="cta-btn" style="margin-top:0;padding:10px;" onclick="handleActivateLicense('modalTokenInput', 'licModalStatus')">驗證並更新</button>
+        <button class="icon-btn" style="justify-content:center;height:40px;" onclick="closeLicenseModal()">關閉</button>
       </div>
     </div>
   </div>
