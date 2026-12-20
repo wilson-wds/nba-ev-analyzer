@@ -10,7 +10,7 @@
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="apple-touch-icon" href="./icon.svg" />
-  <title>NBA 即時比分與運彩 EV 分析儀</title>
+  <title>NBA & 足球四大聯賽 運彩 EV 分析儀</title>
   <style>
     :root {
       --bg-main: #121212;
@@ -64,16 +64,61 @@
     .icon-btn.active { border-color: var(--yellow); color: var(--yellow); }
 
     .tabs {
-      display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
-      max-width: 720px; margin: 10px auto 0;
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+      max-width: 720px; margin: 8px auto 0;
     }
     .tab-btn {
       background: var(--bg-card); color: var(--text-sec); border: 1px solid var(--border);
-      border-radius: 10px; padding: 9px 6px; font-size: 13px; font-weight: 700; cursor: pointer;
+      border-radius: 10px; padding: 8px 4px; font-size: 12px; font-weight: 700; cursor: pointer;
     }
     .tab-btn.active {
       background: var(--yellow); color: #121212; border-color: var(--yellow);
     }
+
+    .league-bar {
+      display: grid; grid-template-columns: repeat(6, 1fr); gap: 5px;
+      max-width: 720px; margin: 8px auto 0;
+    }
+    .league-btn {
+      background: var(--bg-panel); color: var(--text-sec); border: 1px solid var(--border);
+      border-radius: 8px; padding: 6px 2px; font-size: 11px; font-weight: 800; cursor: pointer;
+      white-space: nowrap;
+    }
+    .league-btn.active {
+      background: #A16207; color: #FFFFFF; border-color: var(--yellow);
+    }
+
+    .history-view { display: none; }
+    .history-view.open { display: block; }
+    .kpi-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+    .hist-card {
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px; margin-bottom: 10px;
+    }
+    .hist-card.win { border-color: var(--green); }
+    .hist-card.loss { border-color: var(--red); }
+    .hist-card.push { border-color: var(--amber); }
+    .hist-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; }
+    .hist-title { font-size: 14px; font-weight: 800; color: var(--yellow); }
+    .hist-meta { font-size: 11px; color: var(--text-muted); }
+    .hist-body { font-size: 12px; color: var(--text-sec); line-height: 1.55; }
+    .hist-actual {
+      margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: var(--bg-panel);
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+      font-size: 12px; font-weight: 700;
+    }
+    .hist-actions { display: flex; gap: 6px; margin-top: 8px; }
+    .copy-box {
+      width: 100%; min-height: 104px; margin-top: 8px; resize: vertical;
+      background: var(--bg-main); color: var(--white); border: 1px solid var(--border);
+      border-radius: 10px; padding: 9px 10px; font-size: 12px; line-height: 1.5;
+      font-family: inherit;
+    }
+    .guide-modal { max-width: 560px; max-height: 85vh; overflow-y: auto; }
+    .guide-sec { background: var(--bg-panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; }
+    .guide-sec h4 { margin: 0 0 6px; color: var(--yellow); font-size: 13px; }
+    .guide-sec p, .guide-sec li { font-size: 12px; color: var(--text-sec); line-height: 1.6; margin: 0 0 4px; }
+    .guide-sec ul { margin: 0; padding-left: 18px; }
 
     .container {
       max-width: 720px; margin: 0 auto;
@@ -334,20 +379,30 @@
   <header class="topbar">
     <div class="topbar-row">
       <div class="brand">
-        <span class="brand-title">NBA 運彩分析儀</span>
-        <span class="brand-ver">v2.0</span>
+        <span class="brand-title">NBA &amp; 足球分析儀</span>
+        <span class="brand-ver">v2.5</span>
       </div>
       <div class="icon-actions">
+        <button class="icon-btn" onclick="openGuideModal()">❓ 說明</button>
         <button id="btnLicensePill" class="lic-pill" onclick="openLicenseModal()">🔑 授權</button>
         <button id="btnAutoRefresh" class="icon-btn" onclick="toggleAutoRefresh()">⏱ 60s</button>
-        <button class="icon-btn" onclick="openSettings()">⚙ 莊家</button>
+        <button class="icon-btn" onclick="openSettings()">⚙</button>
         <button class="icon-btn" onclick="loadGames(currentMode, true)">↻</button>
       </div>
     </div>
+    <div class="league-bar">
+      <button class="league-btn active" data-league="nba" onclick="switchLeague('nba')">🏀 NBA</button>
+      <button class="league-btn" data-league="soccer_all" onclick="switchLeague('soccer_all')">⚽ 全部</button>
+      <button class="league-btn" data-league="eng.1" onclick="switchLeague('eng.1')">英超</button>
+      <button class="league-btn" data-league="esp.1" onclick="switchLeague('esp.1')">西甲</button>
+      <button class="league-btn" data-league="ger.1" onclick="switchLeague('ger.1')">德甲</button>
+      <button class="league-btn" data-league="ita.1" onclick="switchLeague('ita.1')">義甲</button>
+    </div>
     <div class="tabs">
-      <button class="tab-btn active" data-mode="today" onclick="switchMode('today')">今日即時比分</button>
-      <button class="tab-btn" data-mode="tomorrow" onclick="switchMode('tomorrow')">明日盤口賽程</button>
+      <button class="tab-btn active" data-mode="today" onclick="switchMode('today')">今日即時</button>
+      <button class="tab-btn" data-mode="tomorrow" onclick="switchMode('tomorrow')">明日/近期</button>
       <button class="tab-btn" data-mode="demo" onclick="switchMode('demo')">模擬模式</button>
+      <button class="tab-btn" data-mode="history" onclick="switchMode('history')">📊 歷史紀錄</button>
     </div>
   </header>
 
@@ -388,7 +443,7 @@
 
         <div class="table-wrap" style="margin-top:10px;">
           <table>
-            <thead>
+            <thead id="dStatsHead">
               <tr>
                 <th class="left">球隊</th>
                 <th>總戰績</th>
@@ -429,28 +484,28 @@
         <div class="toggle-row">
           <label class="check-pill">
             <input type="checkbox" id="chkHomeB2B" onchange="recalculate(false, false)" />
-            <span>主隊 B2B (-1.5)</span>
+            <span id="lblChkHomeB2B">主隊 B2B (-1.5)</span>
           </label>
           <label class="check-pill">
             <input type="checkbox" id="chkAwayB2B" onchange="recalculate(false, false)" />
-            <span>客隊 B2B (-2.5)</span>
+            <span id="lblChkAwayB2B">客隊 B2B (-2.5)</span>
           </label>
         </div>
 
         <div class="form-grid" style="margin-bottom:10px;">
           <div class="field">
-            <label>主隊傷兵扣分（分）</label>
+            <label id="lblInpHomeInj">主隊傷兵扣分（分）</label>
             <input id="inpHomeInj" type="number" step="0.5" value="0.0" inputmode="decimal" />
           </div>
           <div class="field">
-            <label>客隊傷兵扣分（分）</label>
+            <label id="lblInpAwayInj">客隊傷兵扣分（分）</label>
             <input id="inpAwayInj" type="number" step="0.5" value="0.0" inputmode="decimal" />
           </div>
         </div>
 
         <div class="form-grid">
           <div class="field">
-            <label>主隊讓分盤（主讓負/受讓正）</label>
+            <label id="lblInpSpread">主隊讓分盤（主讓負/受讓正）</label>
             <input id="inpSpread" type="number" step="0.5" placeholder="-5.5" inputmode="decimal" />
           </div>
           <div class="field">
@@ -460,7 +515,7 @@
         </div>
 
         <div class="field" style="margin-top:8px;">
-          <label>盤口大小分（選填，如 226.5）</label>
+          <label id="lblInpTotal">盤口大小分（選填，如 226.5）</label>
           <input id="inpTotal" type="number" step="0.5" placeholder="選填" inputmode="decimal" />
         </div>
 
@@ -497,15 +552,96 @@
         </div>
 
         <div id="resultBanner" class="banner">
-          <div id="bRec" class="banner-main">填入盤口讓分與賠率後點擊即時計算。</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <div id="bRec" class="banner-main" style="flex:1">填入盤口讓分與賠率後點擊即時計算。</div>
+            <button id="btnCopyRec" class="mini-btn" onclick="copyRecommendationText()">📋 複製建議投注</button>
+          </div>
           <div id="bTotal" class="banner-total">大小分模型預測：--</div>
           <div id="bBreak" class="banner-break">全因子模型拆解：--</div>
+          <textarea id="copyPreviewBox" class="copy-box" readonly placeholder="完成計算後將顯示可直接複製的建議投注摘要..."></textarea>
         </div>
       </div>
     </section>
 
-    <div class="footer-note">NBA 運彩分析儀 v2.0（GitHub Pages 永久版）｜數據模型僅供機率分析參考</div>
+    <!-- 歷史紀錄（分析結果 vs 實際結果）視圖 -->
+    <section id="historyView" class="history-view">
+      <div class="card">
+        <div class="card-title">
+          <span>📊 歷史分析紀錄與實際結果對獎</span>
+          <button id="btnSyncHistory" class="mini-btn" onclick="syncPendingHistoryScores()">🔄 同步賽果</button>
+        </div>
+        <div id="histSyncMsg" style="font-size:11px;color:var(--text-sec);margin-bottom:8px;">
+          點擊「即時計算並存檔」會自動保存分析；按「同步賽果」可向 ESPN 查詢實際比分自動判定過盤／未過盤。
+        </div>
+        <div class="kpi-grid">
+          <div class="metric-box">
+            <div class="m-label">紀錄總數（已結算 / 待開獎）</div>
+            <div id="hKpiTotal" class="m-val" style="color:var(--yellow)">0 筆</div>
+            <div id="hKpiTotalSub" class="m-sub">--</div>
+          </div>
+          <div class="metric-box">
+            <div class="m-label">讓分／讓球戰績（勝率）</div>
+            <div id="hKpiSpread" class="m-val">--</div>
+            <div id="hKpiSpreadSub" class="m-sub">--</div>
+          </div>
+          <div class="metric-box">
+            <div class="m-label">1單位均注損益 / ROI</div>
+            <div id="hKpiRoi" class="m-val">--</div>
+            <div id="hKpiRoiSub" class="m-sub">--</div>
+          </div>
+          <div class="metric-box">
+            <div class="m-label">大小分／大小球戰績</div>
+            <div id="hKpiOu" class="m-val">--</div>
+            <div id="hKpiOuSub" class="m-sub">--</div>
+          </div>
+        </div>
+        <div class="seg-group" style="grid-template-columns: repeat(4, 1fr); margin-top:4px;">
+          <button class="seg-btn active" data-hfilter="all" onclick="setHistoryFilter('all')">全部</button>
+          <button class="seg-btn" data-hfilter="nba" onclick="setHistoryFilter('nba')">NBA</button>
+          <button class="seg-btn" data-hfilter="soccer" onclick="setHistoryFilter('soccer')">足球</button>
+          <button class="seg-btn" data-hfilter="pending" onclick="setHistoryFilter('pending')">待開獎</button>
+        </div>
+      </div>
+      <div id="historyList"></div>
+    </section>
+
+    <div class="footer-note">NBA &amp; 足球四大聯賽運彩分析儀 v2.5｜數據模型僅供機率分析參考</div>
   </main>
+
+  <!-- 使用說明彈窗 -->
+  <div id="guideModal" class="modal-backdrop">
+    <div class="modal guide-modal">
+      <h3>❓ 使用說明與指標指南（v2.5）</h3>
+      <div class="guide-sec">
+        <h4>1. 快速上手 4 步驟</h4>
+        <ul>
+          <li><b>選擇聯賽</b>：上方可切換「NBA」、「足球全部」、「英超」、「西甲」、「德甲」、「義甲」。</li>
+          <li><b>點選賽事</b>：檢視即時比分、戰績／積分對比、傷停與各莊家即時 EV% 排行。</li>
+          <li><b>微調與存檔</b>：可勾選 B2B（NBA）或一週雙賽（足球）、填傷停扣分，按「即時計算並存檔」。</li>
+          <li><b>一鍵複製</b>：按下方「📋 複製建議投注」即可貼到 LINE / Discord，也可直接長按下方文字框選取複製。</li>
+        </ul>
+      </div>
+      <div class="guide-sec">
+        <h4>2. 核心指標判讀</h4>
+        <ul>
+          <li><b>Edge（盤口價值差）</b>：NBA > +2.0 分、足球 > +0.25 球會標示「★值得關注」。</li>
+          <li><b>EV%（期望值）</b>：正值（綠色）代表長期具數學優勢；足球整數／四分之一盤已精確計入走水退款機率。</li>
+          <li><b>1/4 凱利注碼</b>：保守資金比例建議（EV ≤ 0 時為 0%，建議觀望）。</li>
+        </ul>
+      </div>
+      <div class="guide-sec">
+        <h4>3. 足球四大聯賽泊松進球模型</h4>
+        <p>整合英超、西甲、德甲、義甲即時積分榜場均進／失球、主客場係數、近 5 場狀態與 Dixon-Coles 低比分修正，同時輸出<b>預期進球、1X2 勝平負機率、雙方進球（BTTS）、亞洲讓球盤與大小球 EV%</b>。</p>
+      </div>
+      <div class="guide-sec">
+        <h4>4. 歷史紀錄與自動對獎</h4>
+        <p>切換至「📊 歷史紀錄」可對照每筆<b>分析結果 vs 實際賽果</b>，並統計過盤勝率與 ROI%。點擊「🔄 同步賽果」自動向 ESPN 查詢完賽比分並結算過盤／未過盤／走水；也可手動補登比分。</p>
+      </div>
+      <div class="modal-actions">
+        <button class="cta-btn" style="margin-top:0;padding:10px;" onclick="closeGuideModal()">我知道了</button>
+      </div>
+    </div>
+  </div>
 
   <div id="settingsModal" class="modal-backdrop">
     <div class="modal">

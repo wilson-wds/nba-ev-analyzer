@@ -69,6 +69,7 @@ class NBAFetcher:
         if use_demo:
             demo_games = self.get_demo_games()
             self.db.save_games(demo_games, is_demo=True, clear_same_batch=True)
+            self.db.settle_logs_from_games(demo_games)
             return FetchResult(
                 games=demo_games,
                 source="demo",
@@ -119,13 +120,15 @@ class NBAFetcher:
 
             if games:
                 self.db.save_games(games, is_demo=False)
+                settled = self.db.settle_logs_from_games(games)
                 live_cnt = sum(1 for g in games if (g.get("raw") or {}).get("game_state") == "in")
                 final_cnt = sum(1 for g in games if (g.get("raw") or {}).get("game_state") == "post")
                 multi_tag = " ｜ 含多莊家即時賠率" if multi_odds_map else " ｜ 含 ESPN/DraftKings 即時賠率"
+                settled_tag = f" ｜ 自動對獎 {settled} 筆" if settled > 0 else ""
                 warn_tag = f"（{multi_odds_warn}）" if multi_odds_warn else ""
                 msg = (
                     f"已更新 {slate_date} 賽程共 {len(games)} 場"
-                    f"（進行中 {live_cnt} / 已結束 {final_cnt}）{multi_tag}{warn_tag}"
+                    f"（進行中 {live_cnt} / 已結束 {final_cnt}）{multi_tag}{settled_tag}{warn_tag}"
                     f" ｜ {now_tw}"
                 )
             else:
@@ -421,6 +424,9 @@ class NBAFetcher:
 
             return {
                 "game_id": game_id,
+                "sport": "nba",
+                "league_slug": "nba",
+                "league_name": "NBA",
                 "game_date": slate_date,
                 "start_time_tw": start_time_tw,
                 "status": status_zh,

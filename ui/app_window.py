@@ -28,9 +28,12 @@ from engine.predictor import (
     estimate_injury_suggestion,
     evaluate_bookmakers,
     evaluate_from_game_dict,
+    format_betting_copy_text,
 )
 from license_manager import LicenseStatus, load_saved_license_status
 from scrapers.nba_fetcher import FetchResult, NBAFetcher, localize_game_dict
+from scrapers.soccer_fetcher import SoccerFetcher
+from ui.dialogs import HistoryDialog, UserGuideDialog
 from ui.license_dialog import LicenseInfoDialog
 
 logger = logging.getLogger(__name__)
@@ -57,7 +60,13 @@ class NBAAnalyzerApp(ctk.CTk):
 
         self.db = db or DatabaseManager()
         self.fetcher = fetcher or NBAFetcher(db=self.db)
+        self.soccer_fetcher = SoccerFetcher(db=self.db)
         self.license_status = license_status
+
+        self.active_league_key: str = "nba"  # "nba" | "soccer_all" | "eng.1" | "esp.1" | "ger.1" | "ita.1"
+        self._last_copy_text: str = ""
+        self._last_prediction: PredictionResult | None = None
+        self._last_fetch_upcoming: bool = False
 
         self.games: list[dict[str, Any]] = []
         self.selected_game: dict[str, Any] | None = None
@@ -122,31 +131,61 @@ class NBAAnalyzerApp(ctk.CTk):
         sidebar.grid(row=0, column=0, sticky="nsew")
         sidebar.grid_propagate(False)
         sidebar.grid_columnconfigure(0, weight=1)
-        sidebar.grid_rowconfigure(4, weight=1)
+        sidebar.grid_rowconfigure(5, weight=1)
 
         # 標題區
         header = ctk.CTkFrame(sidebar, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=14, pady=(14, 6))
+        header.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 4))
 
         ctk.CTkLabel(
             header,
-            text="NBA 即時運彩分析儀",
-            font=ctk.CTkFont(family=FONT_FAMILY, size=20, weight="bold"),
+            text="NBA & 足球運彩分析儀",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=19, weight="bold"),
             text_color=c["accent_yellow"],
             anchor="w",
         ).pack(fill="x")
 
         ctk.CTkLabel(
             header,
-            text="即時比分 ｜ 全繁中數據 ｜ 莊家賠率 EV",
+            text="NBA ＋ 足球四大聯賽 ｜ 即時比分 ｜ 歷史對獎",
             font=ctk.CTkFont(family=FONT_FAMILY, size=11),
             text_color=c["text_muted"],
             anchor="w",
         ).pack(fill="x", pady=(2, 0))
 
+        # 球種／聯賽切換列（NBA + 英超/西甲/德甲/義甲）
+        league_box = ctk.CTkFrame(sidebar, fg_color=c["bg_card"], corner_radius=8, border_width=1, border_color=c["border"])
+        league_box.grid(row=1, column=0, sticky="ew", padx=14, pady=(4, 6))
+        league_box.grid_columnconfigure((0, 1, 2), weight=1)
+
+        self._league_buttons: dict[str, ctk.CTkButton] = {}
+        league_items = [
+            ("nba", "🏀 NBA"),
+            ("soccer_all", "⚽ 足球全部"),
+            ("eng.1", "英超"),
+            ("esp.1", "西甲"),
+            ("ger.1", "德甲"),
+            ("ita.1", "義甲"),
+        ]
+        for idx, (l_key, l_label) in enumerate(league_items):
+            r, col = divmod(idx, 3)
+            btn = ctk.CTkButton(
+                league_box,
+                text=l_label,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+                height=28,
+                corner_radius=6,
+                fg_color=c["accent_yellow"] if l_key == self.active_league_key else c["bg_input"],
+                hover_color=c["accent_yellow_hover"] if l_key == self.active_league_key else c["button_secondary_hover"],
+                text_color=c["text_on_yellow"] if l_key == self.active_league_key else c["text_primary"],
+                command=lambda k=l_key: self._switch_league(k),
+            )
+            btn.grid(row=r, column=col, sticky="ew", padx=3, pady=3)
+            self._league_buttons[l_key] = btn
+
         # 操作按鈕區
         btn_frame = ctk.CTkFrame(sidebar, fg_color="transparent")
-        btn_frame.grid(row=1, column=0, sticky="ew", padx=14, pady=(4, 6))
+        btn_frame.grid(row=2, column=0, sticky="ew", padx=14, pady=(2, 6))
         btn_frame.grid_columnconfigure((0, 1), weight=1)
 
         self.btn_refresh_today = ctk.CTkButton(
@@ -156,19 +195,19 @@ class NBAAnalyzerApp(ctk.CTk):
             fg_color=c["accent_yellow"],
             hover_color=c["accent_yellow_hover"],
             text_color=c["text_on_yellow"],
-            height=38,
-            command=lambda: self.start_fetch_games(date_yyyymmdd=None, use_demo=False),
+            height=36,
+            command=lambda: self.start_fetch_games(date_yyyymmdd=None, use_demo=False, upcoming=False),
         )
         self.btn_refresh_today.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
 
         self.btn_refresh_tomorrow = ctk.CTkButton(
             btn_frame,
-            text="明日盤口賽程",
+            text="明日 / 近期盤口",
             font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
             fg_color=c["button_secondary"],
             hover_color=c["button_secondary_hover"],
             text_color=c["text_primary"],
-            height=32,
+            height=30,
             command=self._fetch_upcoming_slate,
         )
         self.btn_refresh_tomorrow.grid(row=1, column=0, sticky="ew", padx=(0, 3), pady=(0, 6))
@@ -180,10 +219,37 @@ class NBAAnalyzerApp(ctk.CTk):
             fg_color=c["button_secondary"],
             hover_color=c["button_secondary_hover"],
             text_color=c["accent_yellow"],
-            height=32,
-            command=lambda: self.start_fetch_games(date_yyyymmdd=None, use_demo=True),
+            height=30,
+            command=lambda: self.start_fetch_games(date_yyyymmdd=None, use_demo=True, upcoming=False),
         )
         self.btn_demo_mode.grid(row=1, column=1, sticky="ew", padx=(3, 0), pady=(0, 6))
+
+        # 歷史紀錄與使用說明按鈕列
+        self.btn_history = ctk.CTkButton(
+            btn_frame,
+            text="📊 歷史紀錄與對獎",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            fg_color="#1E3A5F",
+            hover_color="#254B7A",
+            text_color="#E0F2FE",
+            height=30,
+            command=self._open_history_dialog,
+        )
+        self.btn_history.grid(row=2, column=0, sticky="ew", padx=(0, 3), pady=(0, 6))
+
+        self.btn_user_guide = ctk.CTkButton(
+            btn_frame,
+            text="❓ 使用說明",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            fg_color="#2E2A14",
+            hover_color="#453E1B",
+            border_width=1,
+            border_color=c["accent_yellow"],
+            text_color=c["accent_yellow"],
+            height=30,
+            command=self._open_user_guide,
+        )
+        self.btn_user_guide.grid(row=2, column=1, sticky="ew", padx=(3, 0), pady=(0, 6))
 
         self.btn_odds_settings = ctk.CTkButton(
             btn_frame,
@@ -194,14 +260,14 @@ class NBAAnalyzerApp(ctk.CTk):
             border_width=1,
             border_color=c["border"],
             text_color=c["text_secondary"],
-            height=30,
+            height=28,
             command=self._open_odds_settings_dialog,
         )
-        self.btn_odds_settings.grid(row=2, column=0, columnspan=2, sticky="ew")
+        self.btn_odds_settings.grid(row=3, column=0, columnspan=2, sticky="ew")
 
         # 自動刷新開關
         auto_row = ctk.CTkFrame(sidebar, fg_color="transparent")
-        auto_row.grid(row=2, column=0, sticky="ew", padx=16, pady=(4, 2))
+        auto_row.grid(row=3, column=0, sticky="ew", padx=16, pady=(4, 2))
         self.sw_auto_refresh = ctk.CTkSwitch(
             auto_row,
             text="每 60 秒自動刷新即時比分",
@@ -222,7 +288,7 @@ class NBAAnalyzerApp(ctk.CTk):
             text_color=c["text_secondary"],
             anchor="w",
         )
-        self.lbl_game_count.grid(row=3, column=0, sticky="ew", padx=16, pady=(4, 4))
+        self.lbl_game_count.grid(row=4, column=0, sticky="ew", padx=16, pady=(4, 4))
 
         # 可捲動賽程列表
         self.games_scroll = ctk.CTkScrollableFrame(
@@ -232,7 +298,7 @@ class NBAAnalyzerApp(ctk.CTk):
             border_width=1,
             border_color=c["border"],
         )
-        self.games_scroll.grid(row=4, column=0, sticky="nsew", padx=12, pady=(0, 12))
+        self.games_scroll.grid(row=5, column=0, sticky="nsew", padx=12, pady=(0, 12))
         self.games_scroll.grid_columnconfigure(0, weight=1)
 
     def _build_right_workspace(self) -> None:
@@ -355,13 +421,16 @@ class NBAAnalyzerApp(ctk.CTk):
             stats_grid.grid_columnconfigure(col, weight=1)
 
         headers = ["主/客", "球隊", "總戰績", "主/客戰績", "近10場", "場均得分", "場均失分", "淨勝分", "氣勢/休兵"]
+        self.stats_header_labels: list[ctk.CTkLabel] = []
         for idx, text in enumerate(headers):
-            ctk.CTkLabel(
+            hl = ctk.CTkLabel(
                 stats_grid,
                 text=text,
                 font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
                 text_color=c["accent_yellow"],
-            ).grid(row=0, column=idx, padx=4, pady=(8, 4))
+            )
+            hl.grid(row=0, column=idx, padx=4, pady=(8, 4))
+            self.stats_header_labels.append(hl)
 
         self.away_stat_labels: list[ctk.CTkLabel] = []
         self.home_stat_labels: list[ctk.CTkLabel] = []
@@ -514,12 +583,13 @@ class NBAAnalyzerApp(ctk.CTk):
 
         inj_h_box = ctk.CTkFrame(card, fg_color="transparent")
         inj_h_box.grid(row=3, column=2, sticky="ew", padx=8, pady=(0, 12))
-        ctk.CTkLabel(
+        self.lbl_home_inj_cap = ctk.CTkLabel(
             inj_h_box,
             text="主隊傷兵扣分：",
             font=ctk.CTkFont(family=FONT_FAMILY, size=12),
             text_color=c["text_secondary"],
-        ).pack(side="left")
+        )
+        self.lbl_home_inj_cap.pack(side="left")
         self.entry_home_injury = ctk.CTkEntry(
             inj_h_box,
             width=72,
@@ -534,12 +604,13 @@ class NBAAnalyzerApp(ctk.CTk):
 
         inj_a_box = ctk.CTkFrame(card, fg_color="transparent")
         inj_a_box.grid(row=3, column=3, sticky="ew", padx=(8, 16), pady=(0, 12))
-        ctk.CTkLabel(
+        self.lbl_away_inj_cap = ctk.CTkLabel(
             inj_a_box,
             text="客隊傷兵扣分：",
             font=ctk.CTkFont(family=FONT_FAMILY, size=12),
             text_color=c["text_secondary"],
-        ).pack(side="left")
+        )
+        self.lbl_away_inj_cap.pack(side="left")
         self.entry_away_injury = ctk.CTkEntry(
             inj_a_box,
             width=72,
@@ -579,14 +650,17 @@ class NBAAnalyzerApp(ctk.CTk):
             "小數賠率（自動抓取莊家賠率）",
             "評估投注方向",
         ]
+        self.calc_field_labels: list[ctk.CTkLabel] = []
         for idx, text in enumerate(labels):
-            ctk.CTkLabel(
+            fl = ctk.CTkLabel(
                 card,
                 text=text,
                 font=ctk.CTkFont(family=FONT_FAMILY, size=12),
                 text_color=c["text_secondary"],
                 anchor="w",
-            ).grid(row=1, column=idx, sticky="w", padx=(16 if idx == 0 else 8, 8), pady=(0, 2))
+            )
+            fl.grid(row=1, column=idx, sticky="w", padx=(16 if idx == 0 else 8, 8), pady=(0, 2))
+            self.calc_field_labels.append(fl)
 
         self.entry_spread = ctk.CTkEntry(
             card,
@@ -639,7 +713,7 @@ class NBAAnalyzerApp(ctk.CTk):
         # 計算按鈕與驗證訊息
         action_row = ctk.CTkFrame(card, fg_color="transparent")
         action_row.grid(row=3, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 10))
-        action_row.grid_columnconfigure(1, weight=1)
+        action_row.grid_columnconfigure(2, weight=1)
 
         self.btn_calculate = ctk.CTkButton(
             action_row,
@@ -654,6 +728,19 @@ class NBAAnalyzerApp(ctk.CTk):
         )
         self.btn_calculate.grid(row=0, column=0, sticky="w")
 
+        self.btn_open_history_inline = ctk.CTkButton(
+            action_row,
+            text="📊 查看歷史紀錄",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            fg_color=c["button_secondary"],
+            hover_color=c["button_secondary_hover"],
+            text_color=c["text_primary"],
+            width=130,
+            height=38,
+            command=self._open_history_dialog,
+        )
+        self.btn_open_history_inline.grid(row=0, column=1, sticky="w", padx=(8, 0))
+
         self.lbl_calc_error = ctk.CTkLabel(
             action_row,
             text="",
@@ -661,7 +748,7 @@ class NBAAnalyzerApp(ctk.CTk):
             text_color=c["negative_red"],
             anchor="w",
         )
-        self.lbl_calc_error.grid(row=0, column=1, sticky="ew", padx=(14, 0))
+        self.lbl_calc_error.grid(row=0, column=2, sticky="ew", padx=(14, 0))
 
         # 4 格高對比指標看板
         metrics_frame = ctk.CTkFrame(card, fg_color="transparent")
@@ -673,7 +760,7 @@ class NBAAnalyzerApp(ctk.CTk):
         self.metric_ev = self._create_metric_box(metrics_frame, 2, "模型勝率 / 期望值 EV%")
         self.metric_kelly = self._create_metric_box(metrics_frame, 3, "1/4 凱利建議注碼")
 
-        # 綜合判定與大小分預測橫幅
+        # 綜合判定與大小分預測橫幅（支援一鍵複製 ＋ 滑鼠反白選取文字）
         self.banner_frame = ctk.CTkFrame(
             card,
             fg_color=c["bg_panel"],
@@ -684,14 +771,31 @@ class NBAAnalyzerApp(ctk.CTk):
         self.banner_frame.grid(row=5, column=0, columnspan=4, sticky="ew", padx=16, pady=(2, 12))
         self.banner_frame.grid_columnconfigure(0, weight=1)
 
+        banner_head = ctk.CTkFrame(self.banner_frame, fg_color="transparent")
+        banner_head.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        banner_head.grid_columnconfigure(0, weight=1)
+
         self.lbl_recommendation = ctk.CTkLabel(
-            self.banner_frame,
+            banner_head,
             text="選擇賽事後將自動以抓到的莊家賠率算出期望值。",
             font=ctk.CTkFont(family=FONT_FAMILY, size=15, weight="bold"),
             text_color=c["text_secondary"],
             anchor="w",
         )
-        self.lbl_recommendation.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        self.lbl_recommendation.grid(row=0, column=0, sticky="ew")
+
+        self.btn_copy_rec = ctk.CTkButton(
+            banner_head,
+            text="📋 複製建議投注文字",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            fg_color=c["accent_yellow"],
+            hover_color=c["accent_yellow_hover"],
+            text_color=c["text_on_yellow"],
+            width=165,
+            height=30,
+            command=self._copy_recommendation_text,
+        )
+        self.btn_copy_rec.grid(row=0, column=1, sticky="e", padx=(10, 0))
 
         self.lbl_total_summary = ctk.CTkLabel(
             self.banner_frame,
@@ -710,7 +814,21 @@ class NBAAnalyzerApp(ctk.CTk):
             anchor="w",
             justify="left",
         )
-        self.lbl_breakdown.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 10))
+        self.lbl_breakdown.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 6))
+
+        # 可直接滑鼠反白選取 Ctrl+C 複製的建議投注摘要框
+        self.txt_copy_summary = ctk.CTkTextbox(
+            self.banner_frame,
+            height=96,
+            fg_color=c["bg_main"],
+            text_color=c["text_primary"],
+            border_width=1,
+            border_color=c["border"],
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            wrap="word",
+        )
+        self.txt_copy_summary.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 10))
+        self._set_textbox_selectable_readonly(self.txt_copy_summary, "完成計算後，此處將顯示完整可反白複製的建議投注摘要。")
 
     def _create_metric_box(
         self,
@@ -924,11 +1042,92 @@ class NBAAnalyzerApp(ctk.CTk):
             command=dlg.destroy,
         ).pack(side="left", padx=(10, 0))
 
+    def _open_user_guide(self) -> None:
+        UserGuideDialog(self)
+
+    def _open_history_dialog(self) -> None:
+        HistoryDialog(
+            self,
+            db=self.db,
+            soccer_fetcher=self.soccer_fetcher,
+            on_copy_text=self._copy_to_clipboard,
+        )
+
+    def _copy_to_clipboard(self, text: str) -> None:
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update()
+
+    def _copy_recommendation_text(self) -> None:
+        text = self._last_copy_text.strip()
+        if not text:
+            self._set_status("尚未產生建議投注結果，請先選擇賽事並完成計算。", source=None)
+            return
+        self._copy_to_clipboard(text)
+        self.btn_copy_rec.configure(text="✓ 已複製到剪貼簿！")
+        self._set_status("✓ 已將下方建議投注完整文字複製到剪貼簿，可直接貼上分享！", source=None)
+        self.after(2000, lambda: self.btn_copy_rec.configure(text="📋 複製建議投注文字"))
+
+    def _switch_league(self, league_key: str) -> None:
+        if self._is_fetching:
+            return
+        c = config.COLORS
+        self.active_league_key = league_key
+        for k, btn in self._league_buttons.items():
+            if k == league_key:
+                btn.configure(
+                    fg_color=c["accent_yellow"],
+                    hover_color=c["accent_yellow_hover"],
+                    text_color=c["text_on_yellow"],
+                )
+            else:
+                btn.configure(
+                    fg_color=c["bg_input"],
+                    hover_color=c["button_secondary_hover"],
+                    text_color=c["text_primary"],
+                )
+        self._apply_sport_ui_labels(is_soccer=(league_key != "nba"))
+        self.start_fetch_games(date_yyyymmdd=None, use_demo=False, upcoming=False)
+
+    def _apply_sport_ui_labels(self, *, is_soccer: bool) -> None:
+        if is_soccer:
+            soccer_headers = ["主/客", "球隊", "聯賽戰績", "積分", "近5場", "場均進球", "場均失球", "場均淨球", "聯賽排名"]
+            for lbl, txt in zip(self.stats_header_labels, soccer_headers):
+                lbl.configure(text=txt)
+            self.chk_home_b2b.configure(text=f"主隊一週雙賽/歐戰 ({config.SOCCER_CONGESTION_PENALTY_HOME:+.2f} 球)")
+            self.chk_away_b2b.configure(text=f"客隊一週雙賽/歐戰 ({config.SOCCER_CONGESTION_PENALTY_AWAY:+.2f} 球)")
+            self.lbl_home_inj_cap.configure(text="主隊傷停扣球：")
+            self.lbl_away_inj_cap.configure(text="客隊傷停扣球：")
+            calc_labels = [
+                "主隊亞洲讓球（主讓負 / 受讓正）",
+                "盤口大小球（如 2.5）",
+                "小數賠率（自動抓取莊家賠率）",
+                "評估投注方向",
+            ]
+            for lbl, txt in zip(self.calc_field_labels, calc_labels):
+                lbl.configure(text=txt)
+        else:
+            nba_headers = ["主/客", "球隊", "總戰績", "主/客戰績", "近10場", "場均得分", "場均失分", "淨勝分", "氣勢/休兵"]
+            for lbl, txt in zip(self.stats_header_labels, nba_headers):
+                lbl.configure(text=txt)
+            self.chk_home_b2b.configure(text=f"主隊背靠背 B2B ({config.B2B_PENALTY_HOME:+.1f} 分)")
+            self.chk_away_b2b.configure(text=f"客隊背靠背 B2B ({config.B2B_PENALTY_AWAY:+.1f} 分)")
+            self.lbl_home_inj_cap.configure(text="主隊傷兵扣分：")
+            self.lbl_away_inj_cap.configure(text="客隊傷兵扣分：")
+            calc_labels = [
+                "主隊讓分盤（主讓負 / 受讓正）",
+                "盤口大小分（選填）",
+                "小數賠率（自動抓取莊家賠率）",
+                "評估投注方向",
+            ]
+            for lbl, txt in zip(self.calc_field_labels, calc_labels):
+                lbl.configure(text=txt)
+
     # ------------------------------------------------------------------
     # 資料載入、背景執行緒與 60 秒自動刷新
     # ------------------------------------------------------------------
     def _load_initial_cache(self) -> None:
-        cached_games, last_ts = self.db.load_latest_games(include_demo=False)
+        cached_games, last_ts = self.db.load_latest_games(include_demo=False, sport="nba")
         if cached_games:
             localized = [localize_game_dict(g) for g in cached_games]
             self._apply_fetch_result(
@@ -943,9 +1142,12 @@ class NBAAnalyzerApp(ctk.CTk):
             self._set_status("本機尚無快取，準備連線 ESPN 抓取今日即時比分與賠率...", source="init")
 
     def _fetch_upcoming_slate(self) -> None:
+        if self.active_league_key != "nba":
+            self.start_fetch_games(date_yyyymmdd=None, use_demo=False, upcoming=True)
+            return
         now_tw = datetime.now(TW_TZ)
         us_east_today = (now_tw - timedelta(hours=12)).strftime("%Y%m%d")
-        self.start_fetch_games(date_yyyymmdd=us_east_today, use_demo=False)
+        self.start_fetch_games(date_yyyymmdd=us_east_today, use_demo=False, upcoming=True)
 
     def _toggle_auto_refresh(self) -> None:
         if self.auto_refresh_var.get():
@@ -977,7 +1179,11 @@ class NBAAnalyzerApp(ctk.CTk):
         if not self.auto_refresh_var.get():
             return
         if not self._is_fetching and not self._last_fetch_demo:
-            self.start_fetch_games(date_yyyymmdd=self._last_fetch_date, use_demo=False)
+            self.start_fetch_games(
+                date_yyyymmdd=self._last_fetch_date,
+                use_demo=False,
+                upcoming=self._last_fetch_upcoming,
+            )
         self._schedule_auto_refresh()
 
     def start_fetch_games(
@@ -985,6 +1191,7 @@ class NBAAnalyzerApp(ctk.CTk):
         *,
         date_yyyymmdd: str | None = None,
         use_demo: bool = False,
+        upcoming: bool = False,
     ) -> None:
         if self._is_fetching:
             return
@@ -992,28 +1199,57 @@ class NBAAnalyzerApp(ctk.CTk):
         self._is_fetching = True
         self._last_fetch_date = date_yyyymmdd
         self._last_fetch_demo = use_demo
+        self._last_fetch_upcoming = upcoming
+        league_key = self.active_league_key
         self._set_fetch_buttons_state("disabled")
         self.progress_bar.grid()
         self.progress_bar.start()
 
-        if use_demo:
-            self._set_status("正在載入全繁中模擬測試資料（含即時比分與多莊家比價）...", source="loading")
+        if league_key != "nba":
+            l_title = "足球四大聯賽" if league_key == "soccer_all" else str(config.SOCCER_LEAGUES.get(league_key, {}).get("name_zh", "足球"))
+            if use_demo:
+                self._set_status(f"正在載入 {l_title} 模擬測試資料...", source="loading")
+            elif upcoming:
+                self._set_status(f"正在背景抓取 {l_title} 近期下一輪賽程、積分榜與莊家盤口...", source="loading")
+            else:
+                self._set_status(f"正在背景同步 {l_title} 即時比分、積分榜進失球與莊家賠率...", source="loading")
+        elif use_demo:
+            self._set_status("正在載入 NBA 全繁中模擬測試資料（含即時比分與多莊家比價）...", source="loading")
         elif date_yyyymmdd:
-            self._set_status(f"正在背景抓取 {date_yyyymmdd} 賽程、休兵疲勞度、傷病與國際莊家賠率...", source="loading")
+            self._set_status(f"正在背景抓取 NBA {date_yyyymmdd} 賽程、休兵疲勞度、傷病與國際莊家賠率...", source="loading")
         else:
-            self._set_status("正在背景同步今日即時比分、各節分數、戰績數據與莊家賠率...", source="loading")
+            self._set_status("正在背景同步 NBA 今日即時比分、各節分數、戰績數據與莊家賠率...", source="loading")
 
         worker = threading.Thread(
             target=self._fetch_worker,
-            kwargs={"date_yyyymmdd": date_yyyymmdd, "use_demo": use_demo},
+            kwargs={
+                "league_key": league_key,
+                "date_yyyymmdd": date_yyyymmdd,
+                "use_demo": use_demo,
+                "upcoming": upcoming,
+            },
             daemon=True,
         )
         worker.start()
         self.after(80, self._poll_fetch_queue)
 
-    def _fetch_worker(self, *, date_yyyymmdd: str | None, use_demo: bool) -> None:
+    def _fetch_worker(
+        self,
+        *,
+        league_key: str,
+        date_yyyymmdd: str | None,
+        use_demo: bool,
+        upcoming: bool,
+    ) -> None:
         try:
-            result = self.fetcher.fetch_games(date_yyyymmdd=date_yyyymmdd, use_demo=use_demo)
+            if league_key == "nba":
+                result = self.fetcher.fetch_games(date_yyyymmdd=date_yyyymmdd, use_demo=use_demo)
+            else:
+                result = self.soccer_fetcher.fetch_games(
+                    league=league_key,
+                    upcoming=upcoming,
+                    use_demo=use_demo,
+                )
         except Exception as exc:
             logger.exception("背景抓取發生未預期錯誤: %s", exc)
             result = FetchResult(
@@ -1042,7 +1278,7 @@ class NBAAnalyzerApp(ctk.CTk):
         self._apply_fetch_result(result)
 
     def _set_fetch_buttons_state(self, state: str) -> None:
-        for btn in (self.btn_refresh_today, self.btn_refresh_tomorrow, self.btn_demo_mode):
+        for btn in (self.btn_refresh_today, self.btn_refresh_tomorrow, self.btn_demo_mode, *self._league_buttons.values()):
             btn.configure(state=state)
 
     def _apply_fetch_result(self, result: FetchResult) -> None:
@@ -1060,12 +1296,19 @@ class NBAAnalyzerApp(ctk.CTk):
             self._clear_matchup_view()
 
     # 單場進階攻防數據背景抓取
-    def _fetch_detail_async(self, game_id: str) -> None:
+    def _fetch_detail_async(self, game: dict[str, Any]) -> None:
+        game_id = str(game.get("game_id", ""))
         if not game_id or game_id.startswith("DEMO_") or game_id in self._detail_cache:
             return
+        raw = game.get("raw") or {}
+        sport = str(game.get("sport") or raw.get("sport") or "nba").lower()
+        slug = str(game.get("league_slug") or raw.get("league_slug") or "eng.1")
 
         def _worker() -> None:
-            detail = self.fetcher.fetch_game_detail(game_id)
+            if sport == "soccer":
+                detail = self.soccer_fetcher.fetch_game_detail(game_id, slug)
+            else:
+                detail = self.fetcher.fetch_game_detail(game_id)
             self._detail_queue.put((game_id, detail))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -1113,13 +1356,21 @@ class NBAAnalyzerApp(ctk.CTk):
             home_sc = raw.get("home_score")
             status_zh = str(game.get("status", ""))
 
-            # 第一行：即時／最終分數或未開賽盤口
+            # 第一行：即時／最終分數或未開賽盤口（足球顯示聯賽前綴與 主 vs 客）
+            is_soccer = str(game.get("sport") or raw.get("sport") or "nba").lower() == "soccer"
+            lg_tag = f"[{game.get('league_name') or raw.get('league_name') or '足球'}] " if is_soccer else ""
             if state in ("in", "post") and away_sc is not None and home_sc is not None:
                 live_prefix = "● " if state == "in" else ""
-                line1 = f"{live_prefix}{away_short} {away_sc} - {home_sc} {home_short}  [{status_zh}]"
+                if is_soccer:
+                    line1 = f"{live_prefix}{lg_tag}{home_short} {home_sc}-{away_sc} {away_short}  [{status_zh}]"
+                else:
+                    line1 = f"{live_prefix}{away_short} {away_sc} - {home_sc} {home_short}  [{status_zh}]"
             else:
                 odds_hint = game.get("odds_details") or "盤口未開"
-                line1 = f"{away_short} @ {home_short}   [{odds_hint}]"
+                if is_soccer:
+                    line1 = f"{home_short} vs {away_short}   [{odds_hint}]"
+                else:
+                    line1 = f"{away_short} @ {home_short}   [{odds_hint}]"
 
             # 第二行：時間 + 疲勞警示 + 自動 EV 速覽
             time_short = str(game.get("start_time_tw", "")).replace(" (台灣時間)", "")
@@ -1180,21 +1431,34 @@ class NBAAnalyzerApp(ctk.CTk):
                 )
 
         # 1. 繁中即時記分板與各節比分
+        is_soccer = str(game.get("sport") or raw.get("sport") or "nba").lower() == "soccer"
+        self._apply_sport_ui_labels(is_soccer=is_soccer)
+
         away_zh = str(game.get("away_team", "客隊"))
         home_zh = str(game.get("home_team", "主隊"))
         away_short = str(raw.get("away_short") or away_zh)
         home_short = str(raw.get("home_short") or home_zh)
         away_seed = f"第{raw['away_seed']}名 ｜ " if raw.get("away_seed") else ""
         home_seed = f"第{raw['home_seed']}名 ｜ " if raw.get("home_seed") else ""
+        lg_prefix = f"[{game.get('league_name') or raw.get('league_name') or '足球'}] " if is_soccer else ""
 
         self.lbl_away_title.configure(text=f"客：{away_zh}")
-        self.lbl_away_sub.configure(
-            text=f"{away_seed}總戰績 {game.get('away_record') or '-'} ｜ 客場 {game.get('away_away_record') or '-'} ｜ 近10場 {game.get('away_last10') or '-'}"
-        )
-        self.lbl_home_title.configure(text=f"主：{home_zh}")
-        self.lbl_home_sub.configure(
-            text=f"{home_seed}總戰績 {game.get('home_record') or '-'} ｜ 主場 {game.get('home_home_record') or '-'} ｜ 近10場 {game.get('home_last10') or '-'}"
-        )
+        if is_soccer:
+            self.lbl_away_sub.configure(
+                text=f"{lg_prefix}{away_seed}戰績 {game.get('away_record') or '-'} ｜ 積分 {game.get('away_away_record') or '-'} ｜ 近5場 {game.get('away_last10') or '-'}"
+            )
+            self.lbl_home_title.configure(text=f"主：{home_zh}")
+            self.lbl_home_sub.configure(
+                text=f"{lg_prefix}{home_seed}戰績 {game.get('home_record') or '-'} ｜ 積分 {game.get('home_home_record') or '-'} ｜ 近5場 {game.get('home_last10') or '-'}"
+            )
+        else:
+            self.lbl_away_sub.configure(
+                text=f"{away_seed}總戰績 {game.get('away_record') or '-'} ｜ 客場 {game.get('away_away_record') or '-'} ｜ 近10場 {game.get('away_last10') or '-'}"
+            )
+            self.lbl_home_title.configure(text=f"主：{home_zh}")
+            self.lbl_home_sub.configure(
+                text=f"{home_seed}總戰績 {game.get('home_record') or '-'} ｜ 主場 {game.get('home_home_record') or '-'} ｜ 近10場 {game.get('home_last10') or '-'}"
+            )
 
         state = str(raw.get("game_state", "pre"))
         away_sc = raw.get("away_score")
@@ -1258,29 +1522,61 @@ class NBAAnalyzerApp(ctk.CTk):
         # 3. 完整影響數據表
         def _fmt_num(val: Any, signed: bool = False) -> str:
             if isinstance(val, (int, float)):
+                if is_soccer:
+                    return f"{val:+.2f}" if signed else f"{val:.2f}"
                 return f"{val:+.1f}" if signed else f"{val:.1f}"
             return "--"
 
-        away_vals = [
-            away_short,
-            game.get("away_record") or "-",
-            game.get("away_away_record") or "-",
-            game.get("away_last10") or "-",
-            _fmt_num(raw.get("away_ppg")),
-            _fmt_num(raw.get("away_opp_ppg")),
-            _fmt_num(raw.get("away_point_diff"), signed=True),
-            f"{_format_streak_zh(raw.get('away_streak'))} / 休{a_rest if a_rest is not None else '?'}天",
-        ]
-        home_vals = [
-            home_short,
-            game.get("home_record") or "-",
-            game.get("home_home_record") or "-",
-            game.get("home_last10") or "-",
-            _fmt_num(raw.get("home_ppg")),
-            _fmt_num(raw.get("home_opp_ppg")),
-            _fmt_num(raw.get("home_point_diff"), signed=True),
-            f"{_format_streak_zh(raw.get('home_streak'))} / 休{h_rest if h_rest is not None else '?'}天",
-        ]
+        if is_soccer:
+            lg_badge = str(game.get("league_name") or raw.get("league_name") or "足球")
+            self._add_badge(f"⚽ {lg_badge} 泊松模型", "#1D4ED8", "#FFFFFF")
+            if raw.get("home_ml_odds") and raw.get("draw_ml_odds") and raw.get("away_ml_odds"):
+                self._add_badge(
+                    f"1X2 賠率：主 {raw['home_ml_odds']:.2f} / 和 {raw['draw_ml_odds']:.2f} / 客 {raw['away_ml_odds']:.2f}",
+                    c["button_secondary"],
+                    c["accent_yellow"],
+                )
+            away_vals = [
+                away_short,
+                game.get("away_record") or "-",
+                game.get("away_away_record") or "-",
+                game.get("away_last10") or "-",
+                _fmt_num(raw.get("away_ppg")),
+                _fmt_num(raw.get("away_opp_ppg")),
+                _fmt_num(raw.get("away_point_diff"), signed=True),
+                f"第 {raw['away_seed']} 名" if raw.get("away_seed") else "-",
+            ]
+            home_vals = [
+                home_short,
+                game.get("home_record") or "-",
+                game.get("home_home_record") or "-",
+                game.get("home_last10") or "-",
+                _fmt_num(raw.get("home_ppg")),
+                _fmt_num(raw.get("home_opp_ppg")),
+                _fmt_num(raw.get("home_point_diff"), signed=True),
+                f"第 {raw['home_seed']} 名" if raw.get("home_seed") else "-",
+            ]
+        else:
+            away_vals = [
+                away_short,
+                game.get("away_record") or "-",
+                game.get("away_away_record") or "-",
+                game.get("away_last10") or "-",
+                _fmt_num(raw.get("away_ppg")),
+                _fmt_num(raw.get("away_opp_ppg")),
+                _fmt_num(raw.get("away_point_diff"), signed=True),
+                f"{_format_streak_zh(raw.get('away_streak'))} / 休{a_rest if a_rest is not None else '?'}天",
+            ]
+            home_vals = [
+                home_short,
+                game.get("home_record") or "-",
+                game.get("home_home_record") or "-",
+                game.get("home_last10") or "-",
+                _fmt_num(raw.get("home_ppg")),
+                _fmt_num(raw.get("home_opp_ppg")),
+                _fmt_num(raw.get("home_point_diff"), signed=True),
+                f"{_format_streak_zh(raw.get('home_streak'))} / 休{h_rest if h_rest is not None else '?'}天",
+            ]
         for lbl, val in zip(self.away_stat_labels, away_vals):
             lbl.configure(text=val)
         for lbl, val in zip(self.home_stat_labels, home_vals):
@@ -1290,12 +1586,23 @@ class NBAAnalyzerApp(ctk.CTk):
         if selected_id in self._detail_cache:
             self._render_advanced_detail(game, self._detail_cache[selected_id])
         elif selected_id.startswith("DEMO_"):
-            self.lbl_advanced_stats.configure(
-                text="進階攻防（模擬）：投籃命中率 48.5% vs 46.2% ｜ 三分 37.8% vs 35.1% ｜ 場均籃板 45.2 vs 43.1 ｜ 助攻 28.4 vs 25.8"
-            )
+            if is_soccer:
+                self.lbl_advanced_stats.configure(
+                    text="進階足球數據（模擬）：控球率 56% vs 44% ｜ 射門 15 vs 10 ｜ 射正 6 vs 4 ｜ 角球 7 vs 4 ｜ 犯規 9 vs 11"
+                )
+            else:
+                self.lbl_advanced_stats.configure(
+                    text="進階攻防（模擬）：投籃命中率 48.5% vs 46.2% ｜ 三分 37.8% vs 35.1% ｜ 場均籃板 45.2 vs 43.1 ｜ 助攻 28.4 vs 25.8"
+                )
         else:
-            self.lbl_advanced_stats.configure(text="正在背景載入雙方進階攻防數據（FG% / 3P% / 籃板 / 助攻 / 失誤 / BPI 勝率）...")
-            self._fetch_detail_async(selected_id)
+            self.lbl_advanced_stats.configure(
+                text=(
+                    "正在背景載入足球進階數據（控球率 / 射門 / 射正 / 角球 / 黃紅牌）..."
+                    if is_soccer
+                    else "正在背景載入雙方進階攻防數據（FG% / 3P% / 籃板 / 助攻 / 失誤 / BPI 勝率）..."
+                )
+            )
+            self._fetch_detail_async(game)
 
         # 5. 繁中傷病名單與參考扣分
         injuries = game.get("injuries") or []
@@ -1339,7 +1646,15 @@ class NBAAnalyzerApp(ctk.CTk):
         a_st = ts.get(away_abbr) or {}
 
         parts: list[str] = []
-        if h_st or a_st:
+        if detail.get("sport") == "soccer":
+            if h_st or a_st:
+                parts.append(f"控球率：{home_short} {h_st.get('possessionPct', '-')}% vs {away_short} {a_st.get('possessionPct', '-')}%")
+                parts.append(f"射門：{h_st.get('totalShots', '-')} vs {a_st.get('totalShots', '-')}")
+                parts.append(f"射正：{h_st.get('shotsOnTarget', '-')} vs {a_st.get('shotsOnTarget', '-')}")
+                parts.append(f"角球：{h_st.get('wonCorners', '-')} vs {a_st.get('wonCorners', '-')}")
+                parts.append(f"犯規：{h_st.get('foulsCommitted', '-')} vs {a_st.get('foulsCommitted', '-')}")
+                parts.append(f"黃牌：{h_st.get('yellowCards', '-')} vs {a_st.get('yellowCards', '-')}")
+        elif h_st or a_st:
             parts.append(
                 f"投籃%：{away_short} {a_st.get('fieldGoalPct', '-')}% vs {home_short} {h_st.get('fieldGoalPct', '-')}%"
             )
@@ -1583,10 +1898,21 @@ class NBAAnalyzerApp(ctk.CTk):
         if save_log:
             g = self.selected_game
             raw = g.get("raw") or {}
-            matchup_zh = f"{raw.get('away_short') or g.get('away_team')} @ {raw.get('home_short') or g.get('home_team')}"
+            is_soccer = result.sport == "soccer"
+            h_short = str(raw.get("home_short") or g.get("home_team"))
+            a_short = str(raw.get("away_short") or g.get("away_team"))
+            matchup_zh = f"{h_short} vs {a_short}" if is_soccer else f"{a_short} @ {h_short}"
+            is_final = str(raw.get("game_state", "")) == "post"
+            copy_text = format_betting_copy_text(g, result)
             self.db.save_analysis_log(
                 {
                     "game_id": g.get("game_id", ""),
+                    "sport": result.sport,
+                    "league_slug": g.get("league_slug") or raw.get("league_slug") or ("eng.1" if is_soccer else "nba"),
+                    "league_name": result.league_name,
+                    "game_date": g.get("game_date", ""),
+                    "home_team": g.get("home_team", ""),
+                    "away_team": g.get("away_team", ""),
                     "matchup": matchup_zh,
                     "home_b2b": self.home_b2b_var.get(),
                     "away_b2b": self.away_b2b_var.get(),
@@ -1600,11 +1926,22 @@ class NBAAnalyzerApp(ctk.CTk):
                     "win_probability": result.win_probability,
                     "ev_percent": result.ev_percent,
                     "kelly_fraction_pct": result.kelly_fraction_pct,
+                    "evaluated_side": result.evaluated_side,
+                    "evaluated_side_label": result.evaluated_side_label,
+                    "odds_source": result.odds_source,
+                    "predicted_total": result.predicted_total,
+                    "total_side_label": result.total_side_label,
+                    "total_ev_percent": result.total_ev_percent,
                     "recommendation": result.recommendation,
+                    "actual_home_score": raw.get("home_score") if is_final else None,
+                    "actual_away_score": raw.get("away_score") if is_final else None,
+                    "actual_status": g.get("status", "") if is_final else "未完賽",
+                    "is_final": is_final,
+                    "copy_summary": copy_text,
                 }
             )
             self._set_status(
-                f"已完成試算並寫入分析紀錄：{matchup_zh}（{result.evaluated_side_label}，EV {result.ev_percent:+.2f}%）",
+                f"已完成試算並寫入歷史紀錄：{matchup_zh}（{result.evaluated_side_label}，EV {result.ev_percent:+.2f}%）— 可點左側「歷史紀錄與對獎」追蹤賽果！",
                 source=None,
             )
 
@@ -1615,31 +1952,48 @@ class NBAAnalyzerApp(ctk.CTk):
         g = self.selected_game or {}
         raw = g.get("raw") or {}
         home_short = str(raw.get("home_short") or g.get("home_team", "主隊"))
+        is_soccer = res.sport == "soccer"
+        unit = "球" if is_soccer else "分"
+        edge_thresh_txt = "0.25 球" if is_soccer else "2.0 分"
 
-        # 1. 預測分差
+        # 1. 預測分差 / 預期進球
         margin_val, margin_sub = self.metric_margin
-        margin_val.configure(text=f"{home_short} {res.predicted_margin:+.2f}", text_color=c["accent_yellow"])
-        margin_sub.configure(text=f"公平盤 {home_short} {res.predicted_spread:+.1f} ｜ 獨贏勝率 {res.home_ml_win_probability * 100:.1f}%")
+        if is_soccer and res.expected_home_goals is not None and res.expected_away_goals is not None:
+            margin_val.configure(
+                text=f"主 {res.expected_home_goals:.2f} : 客 {res.expected_away_goals:.2f}",
+                text_color=c["accent_yellow"],
+            )
+            margin_sub.configure(
+                text=(
+                    f"1X2 主{res.home_ml_win_probability*100:.0f}% / "
+                    f"和{(res.draw_probability or 0)*100:.0f}% / "
+                    f"客{(res.away_ml_win_probability or 0)*100:.0f}%"
+                )
+            )
+        else:
+            margin_val.configure(text=f"{home_short} {res.predicted_margin:+.2f}", text_color=c["accent_yellow"])
+            margin_sub.configure(text=f"公平盤 {home_short} {res.predicted_spread:+.1f} ｜ 獨贏勝率 {res.home_ml_win_probability * 100:.1f}%")
 
         # 2. Edge
         edge_val, edge_sub = self.metric_edge
         if res.is_notable_edge:
             edge_color = c["positive_green"] if res.ev_percent > 0 else c["accent_yellow"]
-            edge_tag = "★ 值得關注 (> 2.0 分)"
+            edge_tag = f"★ 值得關注 (> {edge_thresh_txt})"
         elif res.edge > 0:
             edge_color = c["text_primary"]
-            edge_tag = "優勢未達 2.0 分門檻"
+            edge_tag = f"優勢未達 {edge_thresh_txt}門檻"
         else:
             edge_color = c["negative_red"]
             edge_tag = "劣於盤口（無價值）"
-        edge_val.configure(text=f"{res.edge:+.2f} 分", text_color=edge_color)
+        edge_val.configure(text=f"{res.edge:+.2f} {unit}", text_color=edge_color)
         edge_sub.configure(text=f"{res.evaluated_side_label} ｜ {edge_tag}")
 
         # 3. EV%
         ev_val, ev_sub = self.metric_ev
         ev_color = c["positive_green"] if res.ev_percent > 0 else c["negative_red"]
         ev_val.configure(text=f"{res.ev_percent:+.2f}%", text_color=ev_color)
-        ev_sub.configure(text=f"勝率 {res.win_probability * 100:.1f}% ｜ 賠率 {res.decimal_odds:.2f} ({res.odds_source})")
+        push_txt = f"/走{res.push_probability*100:.0f}%" if res.push_probability > 0.005 else ""
+        ev_sub.configure(text=f"勝率 {res.win_probability * 100:.1f}%{push_txt} ｜ 賠率 {res.decimal_odds:.2f} ({res.odds_source})")
 
         # 4. 1/4 凱利注碼
         kelly_val, kelly_sub = self.metric_kelly
@@ -1659,18 +2013,21 @@ class NBAAnalyzerApp(ctk.CTk):
             banner_border, rec_color = c["negative_red"], c["negative_red"]
 
         self.banner_frame.configure(border_color=banner_border)
+        kind_lbl = "亞洲讓球結論" if is_soccer else "讓分盤結論"
         self.lbl_recommendation.configure(
-            text=f"讓分盤結論：{res.recommendation}  →  {res.evaluated_side_label}（採用 {res.odds_source} 賠率 {res.decimal_odds:.2f}）",
+            text=f"{kind_lbl}：{res.recommendation}  →  {res.evaluated_side_label}（採用 {res.odds_source} 賠率 {res.decimal_odds:.2f}）",
             text_color=rec_color,
         )
 
-        # 大小分模型預測
+        # 大小分 / 大小球模型預測
+        tot_name = "大小球模型" if is_soccer else "大小分模型"
+        tot_prec = 2 if is_soccer else 1
         if res.predicted_total is not None and res.total_edge is not None and res.total_ev_percent is not None:
             t_color = c["positive_green"] if res.total_ev_percent > 0 else c["text_secondary"]
             self.lbl_total_summary.configure(
                 text=(
-                    f"大小分模型：預測總分 {res.predicted_total:.1f} vs 盤口 {res.market_total:.1f}  →  "
-                    f"傾向 {res.total_side_label} ｜ 盤差 {res.total_edge:+.2f} 分 ｜ "
+                    f"{tot_name}：預測總{unit} {res.predicted_total:.{tot_prec}f} vs 盤口 {res.market_total:g}  →  "
+                    f"傾向 {res.total_side_label} ｜ 盤差 {res.total_edge:+.2f} {unit} ｜ "
                     f"勝率 {(res.total_win_probability or 0.5) * 100:.1f}% ｜ "
                     f"EV {res.total_ev_percent:+.2f}% ｜ 1/4 凱利 {(res.total_kelly_pct or 0.0):.2f}%"
                 ),
@@ -1678,25 +2035,39 @@ class NBAAnalyzerApp(ctk.CTk):
             )
         elif res.predicted_total is not None:
             self.lbl_total_summary.configure(
-                text=f"大小分模型：依雙方場均得失分與疲勞推估總分 {res.predicted_total:.1f} 分（填入盤口大小分可計算大小分 EV%）",
+                text=f"{tot_name}：模型推估總{unit} {res.predicted_total:.{tot_prec}f} {unit}（填入盤口大小可計算大小 EV%）",
                 text_color=c["text_secondary"],
             )
         else:
-            self.lbl_total_summary.configure(text="大小分模型：缺少場均得失分數據，無法估算總分。", text_color=c["text_muted"])
+            self.lbl_total_summary.configure(text=f"{tot_name}：缺少場均攻防數據，無法估算。", text_color=c["text_muted"])
 
-        # 全因子拆解
-        alt_note = f"+海拔{res.altitude_adj:+.1f}" if res.altitude_adj else ""
-        self.lbl_breakdown.configure(
-            text=(
-                f"全因子拆解（{res.strength_method}）："
-                f"實力(主{res.home_strength:+.1f}/客{res.away_strength:+.1f}) ｜ "
-                f"主客分化{res.split_adj:+.2f} ｜ 連勝動能{res.momentum_adj:+.2f} ｜ "
-                f"主場{res.home_court_adj:+.1f}{alt_note} ｜ "
-                f"B2B(主{res.home_b2b_adj:+.1f}/客{res.away_b2b_adj:+.1f}) ｜ "
-                f"4天3戰{res.fatigue_3in4_adj:+.1f} ｜ 休兵差{res.rest_adj:+.2f} ｜ "
-                f"傷兵(主{res.home_injury_adj:+.1f}/客{res.away_injury_adj:+.1f})"
+        # 全因子拆解 / 1X2 資訊
+        if is_soccer:
+            self.lbl_breakdown.configure(
+                text=(
+                    f"{res.strength_method} ｜ {res.soccer_1x2_note}\n"
+                    f"近況動能{res.momentum_adj:+.2f}球 ｜ 密集賽程(主{res.home_b2b_adj:+.2f}/客{res.away_b2b_adj:+.2f}) ｜ "
+                    f"傷停(主{res.home_injury_adj:+.2f}/客{res.away_injury_adj:+.2f})"
+                )
             )
-        )
+        else:
+            alt_note = f"+海拔{res.altitude_adj:+.1f}" if res.altitude_adj else ""
+            self.lbl_breakdown.configure(
+                text=(
+                    f"全因子拆解（{res.strength_method}）："
+                    f"實力(主{res.home_strength:+.1f}/客{res.away_strength:+.1f}) ｜ "
+                    f"主客分化{res.split_adj:+.2f} ｜ 連勝動能{res.momentum_adj:+.2f} ｜ "
+                    f"主場{res.home_court_adj:+.1f}{alt_note} ｜ "
+                    f"B2B(主{res.home_b2b_adj:+.1f}/客{res.away_b2b_adj:+.1f}) ｜ "
+                    f"4天3戰{res.fatigue_3in4_adj:+.1f} ｜ 休兵差{res.rest_adj:+.2f} ｜ "
+                    f"傷兵(主{res.home_injury_adj:+.1f}/客{res.away_injury_adj:+.1f})"
+                )
+            )
+
+        # 更新可直接複製的建議投注摘要框
+        self._last_prediction = res
+        self._last_copy_text = format_betting_copy_text(g, res)
+        self._set_textbox_selectable_readonly(self.txt_copy_summary, self._last_copy_text)
 
     def _reset_result_cards(self, message: str) -> None:
         c = config.COLORS
@@ -1707,6 +2078,9 @@ class NBAAnalyzerApp(ctk.CTk):
         self.lbl_recommendation.configure(text=message, text_color=c["text_secondary"])
         self.lbl_total_summary.configure(text="大小分模型預測：--", text_color=c["text_muted"])
         self.lbl_breakdown.configure(text="全因子模型拆解：--")
+        self._last_copy_text = ""
+        self._last_prediction = None
+        self._set_textbox_selectable_readonly(self.txt_copy_summary, message)
 
     def _clear_matchup_view(self) -> None:
         self.lbl_away_title.configure(text="客隊：--")
@@ -1758,6 +2132,23 @@ class NBAAnalyzerApp(ctk.CTk):
         textbox.delete("1.0", "end")
         textbox.insert("1.0", content)
         textbox.configure(state="disabled")
+
+    @staticmethod
+    def _set_textbox_selectable_readonly(textbox: ctk.CTkTextbox, content: str) -> None:
+        """讓文字框內容保持不可亂改，但允許滑鼠反白選取與 Ctrl+C / Ctrl+A 複製。"""
+        textbox.configure(state="normal")
+        textbox.delete("1.0", "end")
+        textbox.insert("1.0", content)
+        # 攔截一般打字鍵，但放行 Ctrl+C / Ctrl+A / 方向鍵
+        def _block_edit(event: Any) -> str | None:
+            ctrl = bool(event.state & 0x4)
+            if ctrl and str(event.keysym).lower() in ("c", "a"):
+                return None
+            if str(event.keysym) in ("Left", "Right", "Up", "Down", "Home", "End", "Prior", "Next"):
+                return None
+            return "break"
+
+        textbox._textbox.bind("<Key>", _block_edit)
 
     @staticmethod
     def _parse_float_field(

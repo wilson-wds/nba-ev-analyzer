@@ -128,6 +128,9 @@ def parse_espn_bookmaker_odds(odds_list: Any) -> list[dict[str, Any]]:
         away_ml_odds = american_to_decimal_odds(
             ((moneyline.get("away") or {}).get("close") or {}).get("odds")
         ) or american_to_decimal_odds(away_team_odds.get("moneyLine"))
+        draw_ml_odds = american_to_decimal_odds(
+            ((moneyline.get("draw") or {}).get("close") or {}).get("odds")
+        ) or american_to_decimal_odds((entry.get("drawOdds") or {}).get("moneyLine"))
 
         total_block = entry.get("total") or {}
         over_under = parse_spread_line(entry.get("overUnder"))
@@ -153,6 +156,7 @@ def parse_espn_bookmaker_odds(odds_list: Any) -> list[dict[str, Any]]:
                 "home_spread_odds": home_spread_odds,
                 "away_spread_odds": away_spread_odds,
                 "home_ml_odds": home_ml_odds,
+                "draw_ml_odds": draw_ml_odds,
                 "away_ml_odds": away_ml_odds,
                 "over_under": over_under,
                 "over_odds": over_odds,
@@ -174,15 +178,19 @@ class MultiBookOddsFetcher:
     def fetch_odds_map(
         self,
         api_key: str,
+        *,
+        sport_key: str = "basketball_nba",
+        is_soccer: bool = False,
     ) -> tuple[dict[tuple[str, str], list[dict[str, Any]]], str | None]:
-        """抓取多莊家 NBA 即時盤口，回傳 ({(away_abbr, home_abbr): [book, ...]}, 錯誤訊息)。"""
+        """抓取多莊家即時盤口（支援 NBA 與足球四大聯賽），回傳 ({(away_key, home_key): [book, ...]}, 錯誤訊息)。"""
         clean_key = (api_key or "").strip()
         if not clean_key:
             return {}, None
 
         try:
+            url = config.THE_ODDS_API_SPORT_TMPL.format(sport=sport_key)
             resp = self.session.get(
-                config.THE_ODDS_API_URL,
+                url,
                 params={
                     "apiKey": clean_key,
                     "regions": "eu,uk,us,au",
@@ -207,9 +215,13 @@ class MultiBookOddsFetcher:
             for event in payload:
                 home_en = str(event.get("home_team", "")).strip()
                 away_en = str(event.get("away_team", "")).strip()
-                _, home_abbr = config.translate_team_name(en_name=home_en)
-                _, away_abbr = config.translate_team_name(en_name=away_en)
-                if not home_abbr or not away_abbr:
+                if is_soccer:
+                    home_key, _ = config.translate_soccer_team_name(en_name=home_en, short=True)
+                    away_key, _ = config.translate_soccer_team_name(en_name=away_en, short=True)
+                else:
+                    _, home_key = config.translate_team_name(en_name=home_en)
+                    _, away_key = config.translate_team_name(en_name=away_en)
+                if not home_key or not away_key:
                     continue
 
                 event_books: list[dict[str, Any]] = []
@@ -228,7 +240,7 @@ class MultiBookOddsFetcher:
 
                 event_books.sort(key=lambda b: priority_index.get(b["bookmaker_key"], 999))
                 if event_books:
-                    odds_map[(away_abbr, home_abbr)] = event_books
+                    odds_map[(away_key, home_key)] = event_books
 
             return odds_map, None
         except Exception as exc:
@@ -248,6 +260,7 @@ class MultiBookOddsFetcher:
         home_spread_odds: float | None = None
         away_spread_odds: float | None = None
         home_ml_odds: float | None = None
+        draw_ml_odds: float | None = None
         away_ml_odds: float | None = None
         over_under: float | None = None
         over_odds: float | None = None
@@ -277,6 +290,8 @@ class MultiBookOddsFetcher:
                         home_ml_odds = price
                     elif name == away_low:
                         away_ml_odds = price
+                    elif name == "draw":
+                        draw_ml_odds = price
             elif mkey == "totals":
                 for out in outcomes:
                     name = str(out.get("name", "")).strip().lower()
@@ -301,6 +316,7 @@ class MultiBookOddsFetcher:
             "home_spread_odds": home_spread_odds,
             "away_spread_odds": away_spread_odds,
             "home_ml_odds": home_ml_odds,
+            "draw_ml_odds": draw_ml_odds,
             "away_ml_odds": away_ml_odds,
             "over_under": over_under,
             "over_odds": over_odds,

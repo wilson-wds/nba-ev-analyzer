@@ -124,6 +124,17 @@ class PredictionResult:
     total_ev_percent: float | None = None
     total_kelly_pct: float | None = None
 
+    # 運動類型與足球泊松模型專屬輸出（預設相容 NBA）
+    sport: str = "nba"
+    league_name: str = "NBA"
+    expected_home_goals: float | None = None
+    expected_away_goals: float | None = None
+    draw_probability: float | None = None
+    away_ml_win_probability: float | None = None
+    btts_probability: float | None = None
+    push_probability: float = 0.0
+    soccer_1x2_note: str = ""
+
 
 @dataclass(frozen=True)
 class BookmakerEvaluation:
@@ -528,8 +539,26 @@ def evaluate_from_game_dict(
     bet_side: str = "auto",
     odds_source: str = "",
 ) -> PredictionResult:
-    """直接從 nba_fetcher / database 產生的 game dict 執行全因子分析。"""
+    """直接從 nba_fetcher / soccer_fetcher / database 產生的 game dict 執行全因子分析。"""
     raw = game.get("raw") if isinstance(game.get("raw"), dict) else {}
+    sport = str(game.get("sport") or raw.get("sport") or "nba").lower()
+    if sport == "soccer":
+        return evaluate_soccer_from_game_dict(
+            game,
+            home_congestion=bool(game.get("home_b2b")) if home_b2b is None else home_b2b,
+            away_congestion=bool(game.get("away_b2b")) if away_b2b is None else away_b2b,
+            home_injury_penalty=home_injury_penalty,
+            away_injury_penalty=away_injury_penalty,
+            market_spread=market_spread,
+            market_total=market_total,
+            decimal_odds=decimal_odds,
+            home_spread_odds=home_spread_odds,
+            away_spread_odds=away_spread_odds,
+            over_odds=over_odds,
+            under_odds=under_odds,
+            bet_side=bet_side,
+            odds_source=odds_source,
+        )
 
     eff_home_odds = home_spread_odds if decimal_odds is None else None
     eff_away_odds = away_spread_odds if decimal_odds is None else None
@@ -768,3 +797,414 @@ def _optional_int(val: Any) -> int | None:
         return int(float(val))
     except (ValueError, TypeError):
         return None
+
+
+# ---------------------------------------------------------------------------
+# 足球四大聯賽：泊松 + Dixon-Coles 進球期望與亞洲讓球／大小球／1X2 計算引擎
+# ---------------------------------------------------------------------------
+def _poisson_pmf(lam: float, k: int) -> float:
+    if lam <= 0:
+        return 1.0 if k == 0 else 0.0
+    return math.exp(-lam) * (lam ** k) / math.factorial(k)
+
+
+def _build_bivariate_goal_matrix(
+    lam_home: float,
+    lam_away: float,
+    max_goals: int = 8,
+    rho: float = config.SOCCER_DIXON_COLES_RHO,
+) -> list[list[float]]:
+    """建構足球進球聯合機率矩陣 P(主=i, 客=j)（含 Dixon-Coles 低比分修正）。"""
+    p_h = [_poisson_pmf(lam_home, i) for i in range(max_goals + 1)]
+    p_a = [_poisson_pmf(lam_away, j) for j in range(max_goals + 1)]
+    matrix: list[list[float]] = []
+    total_p = 0.0
+    for i in range(max_goals + 1):
+        row: list[float] = []
+        for j in range(max_goals + 1):
+            tau = 1.0
+            if i == 0 and j == 0:
+                tau = max(0.05, 1.0 - lam_home * lam_away * rho)
+            elif i == 0 and j == 1:
+                tau = max(0.05, 1.0 + lam_home * rho)
+            elif i == 1 and j == 0:
+                tau = max(0.05, 1.0 + lam_away * rho)
+            elif i == 1 and j == 1:
+                tau = max(0.05, 1.0 - rho)
+            val = p_h[i] * p_a[j] * tau
+            row.append(val)
+            total_p += val
+        matrix.append(row)
+    if total_p > 0:
+        inv = 1.0 / total_p
+        for i in range(max_goals + 1):
+            for j in range(max_goals + 1):
+                matrix[i][j] *= inv
+    return matrix
+
+
+def _soccer_form_adj(form_str: str) -> float:
+    """將近 5 場狀態（如 'WWDLW'）轉為小幅進球期望加成（約 -0.15 ~ +0.15 球）。"""
+    s = (form_str or "").strip().upper()
+    valid = [ch for ch in s if ch in ("W", "D", "L")]
+    if not valid:
+        return 0.0
+    pts = sum(3 if ch == "W" else (1 if ch == "D" else 0) for ch in valid)
+    avg_pts = pts / (len(valid) * 3.0)  # 0.0 ~ 1.0, neutral ~0.46
+    return max(-0.18, min(0.18, (avg_pts - 0.46) * 0.36))
+
+
+def _asian_handicap_probs(
+    matrix: list[list[float]],
+    handicap: float,
+    side: str,
+) -> tuple[float, float, float]:
+    """依進球矩陣計算亞洲讓球盤（含平手/半球/一球/平半/半一）的等效 (勝率, 走水率, 敗率)。"""
+    # 拆解四分之一盤（如 -0.25 -> 50% 在 0.0 + 50% 在 -0.5）
+    frac = round((handicap * 4) % 4)
+    if frac in (1, 3):
+        lines = (handicap - 0.25, handicap + 0.25)
+    else:
+        lines = (handicap,)
+
+    win_sum = push_sum = loss_sum = 0.0
+    weight = 1.0 / len(lines)
+    n = len(matrix)
+    for line in lines:
+        for i in range(n):
+            for j in range(n):
+                p = matrix[i][j]
+                diff = (i - j) + line if side == "home" else (j - i) - line
+                if diff > 1e-9:
+                    win_sum += p * weight
+                elif abs(diff) <= 1e-9:
+                    push_sum += p * weight
+                else:
+                    loss_sum += p * weight
+    return win_sum, push_sum, loss_sum
+
+
+def _total_goals_probs(
+    matrix: list[list[float]],
+    line: float,
+    is_over: bool,
+) -> tuple[float, float, float]:
+    """依進球矩陣計算大小球（含四分之一盤與整數盤走水）之 (勝率, 走水率, 敗率)。"""
+    frac = round((line * 4) % 4)
+    lines = (line - 0.25, line + 0.25) if frac in (1, 3) else (line,)
+    win_sum = push_sum = loss_sum = 0.0
+    weight = 1.0 / len(lines)
+    n = len(matrix)
+    for ln in lines:
+        for i in range(n):
+            for j in range(n):
+                p = matrix[i][j]
+                diff = (i + j) - ln
+                if abs(diff) <= 1e-9:
+                    push_sum += p * weight
+                elif (diff > 0 and is_over) or (diff < 0 and not is_over):
+                    win_sum += p * weight
+                else:
+                    loss_sum += p * weight
+    return win_sum, push_sum, loss_sum
+
+
+def _ev_with_push(win_p: float, loss_p: float, decimal_odds: float) -> float:
+    """含走水退款（Push）之精確期望值：EV = P(win)*(odds - 1) - P(loss)。"""
+    return win_p * (decimal_odds - 1.0) - loss_p
+
+
+def _kelly_with_push(win_p: float, loss_p: float, decimal_odds: float) -> float:
+    if decimal_odds <= 1.0:
+        return 0.0
+    ev = _ev_with_push(win_p, loss_p, decimal_odds)
+    if ev <= 0.0:
+        return 0.0
+    full_kelly = ev / (decimal_odds - 1.0)
+    return min(max(0.0, full_kelly * config.KELLY_FRACTION) * 100.0, 25.0)
+
+
+def evaluate_soccer_from_game_dict(
+    game: dict[str, Any],
+    *,
+    home_congestion: bool = False,
+    away_congestion: bool = False,
+    home_injury_penalty: float = 0.0,
+    away_injury_penalty: float = 0.0,
+    market_spread: float = 0.0,
+    market_total: float | None = None,
+    decimal_odds: float | None = None,
+    home_spread_odds: float | None = None,
+    away_spread_odds: float | None = None,
+    over_odds: float | None = None,
+    under_odds: float | None = None,
+    bet_side: str = "auto",
+    odds_source: str = "",
+) -> PredictionResult:
+    """歐洲足球四大聯賽：泊松 + Dixon-Coles 進球期望、亞洲讓球盤、大小球與 1X2 精算引擎。"""
+    if not math.isfinite(market_spread):
+        raise ValueError("讓球盤口必須為有效數值（例如 -0.5 或 +0.5）")
+
+    raw = game.get("raw") if isinstance(game.get("raw"), dict) else {}
+    slug = str(game.get("league_slug") or raw.get("league_slug") or "eng.1")
+    league_cfg = config.SOCCER_LEAGUES.get(slug, config.SOCCER_LEAGUES["eng.1"])
+    league_name = str(game.get("league_name") or raw.get("league_name") or league_cfg["name_zh"])
+
+    home_disp = str(raw.get("home_short") or game.get("home_team") or "主隊")
+    away_disp = str(raw.get("away_short") or game.get("away_team") or "客隊")
+
+    base_avg = float(league_cfg["avg_goals_per_team"])
+    home_mult = float(league_cfg["home_mult"])
+    away_mult = float(league_cfg["away_mult"])
+
+    h_gf = _optional_float(raw.get("home_ppg"))
+    h_ga = _optional_float(raw.get("home_opp_ppg"))
+    a_gf = _optional_float(raw.get("away_ppg"))
+    a_ga = _optional_float(raw.get("away_opp_ppg"))
+
+    if h_gf is not None and h_ga is not None and a_gf is not None and a_ga is not None:
+        h_att = max(0.45, min(2.2, h_gf / base_avg))
+        h_def = max(0.45, min(2.2, h_ga / base_avg))
+        a_att = max(0.45, min(2.2, a_gf / base_avg))
+        a_def = max(0.45, min(2.2, a_ga / base_avg))
+        lam_h = base_avg * h_att * a_def * home_mult
+        lam_a = base_avg * a_att * h_def * away_mult
+        method_label = f"{league_name} 泊松進球期望模型 (Dixon-Coles)"
+    else:
+        lam_h = base_avg * home_mult
+        lam_a = base_avg * away_mult
+        method_label = f"{league_name} 基準泊松模型"
+
+    # 近 5 場狀態微調
+    h_form_adj = _soccer_form_adj(str(raw.get("home_form") or game.get("home_last10") or ""))
+    a_form_adj = _soccer_form_adj(str(raw.get("away_form") or game.get("away_last10") or ""))
+    momentum_adj = h_form_adj - a_form_adj
+
+    # 歐戰／一週雙賽疲勞與傷停扣球
+    h_cong_adj = config.SOCCER_CONGESTION_PENALTY_HOME if home_congestion else 0.0
+    a_cong_adj = config.SOCCER_CONGESTION_PENALTY_AWAY if away_congestion else 0.0
+    h_inj_adj = -abs(float(home_injury_penalty))
+    a_inj_adj = -abs(float(away_injury_penalty))
+
+    lam_h = max(0.25, min(4.2, lam_h + h_form_adj + h_cong_adj + h_inj_adj * 0.7))
+    lam_a = max(0.20, min(3.8, lam_a + a_form_adj + a_cong_adj + a_inj_adj * 0.7))
+    # 傷停同時略為削弱對手防守或自身防守，避免只降總分不降勝率
+    if h_inj_adj < 0:
+        lam_a = min(4.0, lam_a + abs(h_inj_adj) * 0.3)
+    if a_inj_adj < 0:
+        lam_h = min(4.2, lam_h + abs(a_inj_adj) * 0.3)
+
+    matrix = _build_bivariate_goal_matrix(lam_h, lam_a)
+
+    # 1X2 勝平負與雙方進球（BTTS）機率
+    p_home_win = sum(matrix[i][j] for i in range(9) for j in range(9) if i > j)
+    p_draw = sum(matrix[i][i] for i in range(9))
+    p_away_win = sum(matrix[i][j] for i in range(9) for j in range(9) if i < j)
+    p_btts = sum(matrix[i][j] for i in range(1, 9) for j in range(1, 9))
+
+    predicted_margin = lam_h - lam_a
+    predicted_spread = -predicted_margin
+    home_edge = predicted_margin + market_spread
+    away_edge = -home_edge
+
+    # 評估主/客亞洲讓球盤
+    h_win_p, h_push_p, h_loss_p = _asian_handicap_probs(matrix, market_spread, "home")
+    a_win_p, a_push_p, a_loss_p = _asian_handicap_probs(matrix, market_spread, "away")
+
+    eff_h_odds = home_spread_odds if decimal_odds is None else None
+    eff_a_odds = away_spread_odds if decimal_odds is None else None
+    if decimal_odds is None:
+        if eff_h_odds is None:
+            eff_h_odds = _optional_float(raw.get("home_spread_odds"))
+        if eff_a_odds is None:
+            eff_a_odds = _optional_float(raw.get("away_spread_odds"))
+    fallback_odds = decimal_odds if decimal_odds is not None else config.DEFAULT_DECIMAL_ODDS
+
+    h_odds_use = eff_h_odds if (eff_h_odds and eff_h_odds > 1.0) else fallback_odds
+    a_odds_use = eff_a_odds if (eff_a_odds and eff_a_odds > 1.0) else fallback_odds
+
+    side_choice = (bet_side or "auto").strip().lower()
+    if side_choice == "home":
+        evaluated_side = "home"
+    elif side_choice == "away":
+        evaluated_side = "away"
+    else:
+        ev_h = _ev_with_push(h_win_p, h_loss_p, h_odds_use)
+        ev_a = _ev_with_push(a_win_p, a_loss_p, a_odds_use)
+        evaluated_side = "home" if ev_h >= ev_a else "away"
+
+    if evaluated_side == "home":
+        win_p, push_p, loss_p = h_win_p, h_push_p, h_loss_p
+        edge = home_edge
+        used_odds = h_odds_use
+        sp_txt = _format_soccer_spread(market_spread)
+        evaluated_side_label = f"主隊受/讓球 ({home_disp} {sp_txt})"
+    else:
+        win_p, push_p, loss_p = a_win_p, a_push_p, a_loss_p
+        edge = away_edge
+        used_odds = a_odds_use
+        sp_txt = _format_soccer_spread(-market_spread)
+        evaluated_side_label = f"客隊受/讓球 ({away_disp} {sp_txt})"
+
+    if not math.isfinite(used_odds) or used_odds <= 1.0:
+        raise ValueError("小數賠率必須為大於 1.00 的有效數值（例如 1.90）")
+
+    ev_decimal = _ev_with_push(win_p, loss_p, used_odds)
+    ev_percent = ev_decimal * 100.0
+    kelly_pct = _kelly_with_push(win_p, loss_p, used_odds)
+    is_notable = edge > config.SOCCER_EDGE_ALERT_THRESHOLD
+
+    if is_notable and ev_percent > 0:
+        recommendation, signal_level = "值得關注（正期望值）", "positive"
+    elif is_notable and ev_percent <= 0:
+        recommendation, signal_level = "值得關注（盤口有優勢，但賠率偏低 EV ≤ 0）", "warning"
+    elif ev_percent > 0:
+        recommendation, signal_level = "微幅正 EV（進球盤差未達 0.25 球）", "warning"
+    else:
+        recommendation, signal_level = "觀望（無正期望值）", "negative"
+
+    # 大小球預測
+    pred_total = round(lam_h + lam_a, 2)
+    total_edge: float | None = None
+    total_side_label = ""
+    total_win_prob: float | None = None
+    total_ev_pct: float | None = None
+    total_kelly_pct: float | None = None
+
+    if market_total is not None and math.isfinite(market_total):
+        diff = pred_total - market_total
+        is_over = diff >= 0
+        total_edge = round(abs(diff), 2)
+        total_side_label = f"大球 (Over {market_total:g})" if is_over else f"小球 (Under {market_total:g})"
+        o_odds = over_odds if over_odds is not None else _optional_float(raw.get("over_odds"))
+        u_odds = under_odds if under_odds is not None else _optional_float(raw.get("under_odds"))
+        t_odds = (o_odds if (o_odds and o_odds > 1.0) else config.DEFAULT_DECIMAL_ODDS) if is_over else (
+            u_odds if (u_odds and u_odds > 1.0) else config.DEFAULT_DECIMAL_ODDS
+        )
+        tw, _tp, tl = _total_goals_probs(matrix, market_total, is_over)
+        total_win_prob = round(tw, 4)
+        total_ev_pct = round(_ev_with_push(tw, tl, t_odds) * 100.0, 2)
+        total_kelly_pct = round(_kelly_with_push(tw, tl, t_odds), 2)
+
+    # 1X2 勝平負與雙方進球摘要（若有 1X2 賠率一併提示最佳 1X2 選項）
+    h_ml = _optional_float(raw.get("home_ml_odds"))
+    d_ml = _optional_float(raw.get("draw_ml_odds"))
+    a_ml = _optional_float(raw.get("away_ml_odds"))
+    ml_best = ""
+    ml_candidates: list[tuple[str, float, float]] = []
+    if h_ml and h_ml > 1.0:
+        ml_candidates.append((f"{home_disp}獨贏", h_ml, (p_home_win * h_ml - 1.0) * 100.0))
+    if d_ml and d_ml > 1.0:
+        ml_candidates.append(("和局", d_ml, (p_draw * d_ml - 1.0) * 100.0))
+    if a_ml and a_ml > 1.0:
+        ml_candidates.append((f"{away_disp}獨贏", a_ml, (p_away_win * a_ml - 1.0) * 100.0))
+    if ml_candidates:
+        ml_candidates.sort(key=lambda x: x[2], reverse=True)
+        b_lbl, b_od, b_ev = ml_candidates[0]
+        ml_best = f" ｜ 1X2最優：{b_lbl} ({b_od:.2f}, EV {b_ev:+.1f}%)"
+
+    soccer_1x2_note = (
+        f"1X2機率：主勝 {p_home_win*100:.1f}% / 和局 {p_draw*100:.1f}% / 客勝 {p_away_win*100:.1f}%"
+        f" ｜ 雙方進球(BTTS) {p_btts*100:.1f}%{ml_best}"
+    )
+
+    return PredictionResult(
+        home_strength=round(h_gf - h_ga, 2) if (h_gf is not None and h_ga is not None) else 0.0,
+        away_strength=round(a_gf - a_ga, 2) if (a_gf is not None and a_ga is not None) else 0.0,
+        strength_method=method_label,
+        split_adj=0.0,
+        momentum_adj=round(momentum_adj, 2),
+        home_court_adj=round((home_mult - away_mult) * base_avg, 2),
+        altitude_adj=0.0,
+        home_b2b_adj=round(h_cong_adj, 2),
+        away_b2b_adj=round(a_cong_adj, 2),
+        fatigue_3in4_adj=0.0,
+        rest_adj=0.0,
+        home_injury_adj=round(h_inj_adj, 2),
+        away_injury_adj=round(a_inj_adj, 2),
+        predicted_margin=round(predicted_margin, 2),
+        predicted_spread=round(predicted_spread, 2),
+        home_edge=round(home_edge, 2),
+        evaluated_side=evaluated_side,
+        evaluated_side_label=evaluated_side_label,
+        edge=round(edge, 2),
+        is_notable_edge=is_notable,
+        win_probability=round(win_p, 4),
+        home_ml_win_probability=round(p_home_win, 4),
+        ev_decimal=round(ev_decimal, 4),
+        ev_percent=round(ev_percent, 2),
+        kelly_fraction_pct=round(kelly_pct, 2),
+        recommendation=recommendation,
+        signal_level=signal_level,
+        market_spread=round(market_spread, 2),
+        market_total=round(market_total, 2) if market_total is not None else None,
+        decimal_odds=round(used_odds, 3),
+        odds_source=odds_source or str(raw.get("odds_provider") or "手動輸入"),
+        predicted_total=pred_total,
+        total_edge=total_edge,
+        total_side_label=total_side_label,
+        total_win_probability=total_win_prob,
+        total_ev_percent=total_ev_pct,
+        total_kelly_pct=total_kelly_pct,
+        sport="soccer",
+        league_name=league_name,
+        expected_home_goals=round(lam_h, 2),
+        expected_away_goals=round(lam_a, 2),
+        draw_probability=round(p_draw, 4),
+        away_ml_win_probability=round(p_away_win, 4),
+        btts_probability=round(p_btts, 4),
+        push_probability=round(push_p, 4),
+        soccer_1x2_note=soccer_1x2_note,
+    )
+
+
+def _format_soccer_spread(spread: float) -> str:
+    if abs(spread) < 1e-9:
+        return "0 (平手)"
+    if spread > 0:
+        return f"+{spread:g}"
+    return f"{spread:g}"
+
+
+def format_betting_copy_text(game: dict[str, Any], res: PredictionResult) -> str:
+    """產出乾淨、可直接貼到 LINE / Discord / 筆記的建議投注摘要文字（同時支援 NBA 與足球）。"""
+    raw = game.get("raw") or {}
+    home_full = str(game.get("home_team") or "主隊")
+    away_full = str(game.get("away_team") or "客隊")
+    home_short = str(raw.get("home_short") or home_full)
+    start_tw = str(game.get("start_time_tw") or "")
+
+    if res.sport == "soccer":
+        lines = [
+            f"【{res.league_name} 足球運彩分析建議】{start_tw}",
+            f"對戰：{home_full} (主) vs {away_full} (客)",
+            f"▶ 讓球建議：{res.recommendation} → {res.evaluated_side_label}",
+            f"  預期進球：主 {res.expected_home_goals:.2f} : 客 {res.expected_away_goals:.2f}（預測淨勝 {home_short} {res.predicted_margin:+.2f} 球｜盤差 Edge {res.edge:+.2f} 球）",
+            f"  過盤勝率：{res.win_probability*100:.1f}%"
+            + (f"（走水 {res.push_probability*100:.1f}%）" if res.push_probability > 0.005 else "")
+            + f" ｜ 賠率：{res.decimal_odds:.2f}（{res.odds_source}） ｜ 期望值 EV：{res.ev_percent:+.2f}% ｜ 1/4 凱利：{res.kelly_fraction_pct:.2f}%",
+        ]
+        if res.predicted_total is not None and res.total_edge is not None and res.total_ev_percent is not None:
+            lines.append(
+                f"▶ 大小球建議：{res.total_side_label}（預期總球 {res.predicted_total:.2f} vs 盤口 {res.market_total:g}｜EV {res.total_ev_percent:+.2f}%｜1/4 凱利 {(res.total_kelly_pct or 0):.2f}%）"
+            )
+        if res.soccer_1x2_note:
+            lines.append(f"▶ {res.soccer_1x2_note}")
+        return "\n".join(lines)
+
+    lines = [
+        f"【NBA 運彩分析建議】{start_tw}",
+        f"對戰：{away_full} (客) @ {home_full} (主)",
+        f"▶ 讓分盤建議：{res.recommendation} → {res.evaluated_side_label}",
+        f"  預測分差：{home_short} {res.predicted_margin:+.2f} 分（公平盤 {res.predicted_spread:+.1f}｜盤差 Edge {res.edge:+.2f} 分）",
+        f"  模型勝率：{res.win_probability*100:.1f}% ｜ 賠率：{res.decimal_odds:.2f}（{res.odds_source}） ｜ 期望值 EV：{res.ev_percent:+.2f}% ｜ 1/4 凱利：{res.kelly_fraction_pct:.2f}%",
+    ]
+    if res.predicted_total is not None and res.total_edge is not None and res.total_ev_percent is not None:
+        lines.append(
+            f"▶ 大小分建議：{res.total_side_label}（預測總分 {res.predicted_total:.1f} vs 盤口 {res.market_total:.1f}｜EV {res.total_ev_percent:+.2f}%｜1/4 凱利 {(res.total_kelly_pct or 0):.2f}%）"
+        )
+    alt_note = f"+海拔{res.altitude_adj:+.1f}" if res.altitude_adj else ""
+    lines.append(
+        f"▶ 因子拆解：實力(主{res.home_strength:+.1f}/客{res.away_strength:+.1f})｜主客分化{res.split_adj:+.2f}｜動能{res.momentum_adj:+.2f}｜主場{res.home_court_adj:+.1f}{alt_note}｜B2B(主{res.home_b2b_adj:+.1f}/客{res.away_b2b_adj:+.1f})｜傷兵(主{res.home_injury_adj:+.1f}/客{res.away_injury_adj:+.1f})"
+    )
+    return "\n".join(lines)

@@ -34,8 +34,10 @@ from engine.predictor import (  # noqa: E402
     estimate_injury_suggestion,
     evaluate_bookmakers,
     evaluate_from_game_dict,
+    format_betting_copy_text,
 )
 from scrapers.nba_fetcher import NBAFetcher  # noqa: E402
+from scrapers.soccer_fetcher import SoccerFetcher  # noqa: E402
 
 logger = logging.getLogger("nba_mobile_web")
 TW_TZ = timezone(timedelta(hours=config.TAIWAN_UTC_OFFSET_HOURS))
@@ -50,6 +52,7 @@ app = FastAPI(
 # 共用實例與輕量記憶體快取（避免多裝置短時間重複請求 ESPN）
 db = DatabaseManager()
 fetcher = NBAFetcher(db=db)
+soccer_fetcher = SoccerFetcher(db=db)
 
 _SLATE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _DETAIL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -84,6 +87,12 @@ class SettingsRequest(BaseModel):
     the_odds_api_key: str = ""
 
 
+class SettleHistoryRequest(BaseModel):
+    actual_home_score: int = Field(ge=0)
+    actual_away_score: int = Field(ge=0)
+    actual_status: str = "手動結算"
+
+
 # ---------------------------------------------------------------------------
 # 靜態檔與 PWA 入口
 # ---------------------------------------------------------------------------
@@ -116,22 +125,30 @@ def health_check() -> dict[str, Any]:
 @app.get("/api/games")
 def get_games(
     mode: str = Query(default="today", pattern="^(today|tomorrow|demo)$"),
+    league: str = Query(default="nba", pattern="^(nba|soccer_all|eng\\.1|esp\\.1|ger\\.1|ita\\.1)$"),
     force: bool = Query(default=False),
 ) -> dict[str, Any]:
-    """取得今日即時比分、明日盤口賽程或 Demo 測試資料，並附上預先計算好的莊家 EV 排行。"""
+    """取得 NBA 或足球四大聯賽即時比分、預告盤口或 Demo 測試資料，並附上莊家 EV 排行。"""
+    cache_key = f"{league}:{mode}"
     now_mono = time.monotonic()
-    if not force and mode in _SLATE_CACHE:
-        cached_at, payload = _SLATE_CACHE[mode]
+    if not force and cache_key in _SLATE_CACHE:
+        cached_at, payload = _SLATE_CACHE[cache_key]
         if now_mono - cached_at < SLATE_TTL_SECONDS:
             return payload
 
-    date_yyyymmdd: str | None = None
     use_demo = mode == "demo"
-    if mode == "tomorrow":
-        now_tw = datetime.now(TW_TZ)
-        date_yyyymmdd = (now_tw - timedelta(hours=12)).strftime("%Y%m%d")
-
-    result = fetcher.fetch_games(date_yyyymmdd=date_yyyymmdd, use_demo=use_demo)
+    if league == "nba":
+        date_yyyymmdd: str | None = None
+        if mode == "tomorrow":
+            now_tw = datetime.now(TW_TZ)
+            date_yyyymmdd = (now_tw - timedelta(hours=12)).strftime("%Y%m%d")
+        result = fetcher.fetch_games(date_yyyymmdd=date_yyyymmdd, use_demo=use_demo)
+    else:
+        result = soccer_fetcher.fetch_games(
+            league=league,
+            upcoming=(mode == "tomorrow"),
+            use_demo=use_demo,
+        )
 
     enriched_games: list[dict[str, Any]] = []
     for g in result.games:
@@ -186,26 +203,35 @@ def get_games(
 
     payload = {
         "mode": mode,
+        "league": league,
         "source": result.source,
         "message": result.message,
         "updated_at": result.updated_at,
         "has_odds_api_key": bool(db.get_setting("the_odds_api_key", "").strip()),
         "games": enriched_games,
     }
-    _SLATE_CACHE[mode] = (now_mono, payload)
+    _SLATE_CACHE[cache_key] = (now_mono, payload)
     return payload
 
 
 @app.get("/api/game/{game_id}/detail")
-def get_game_detail(game_id: str) -> dict[str, Any]:
-    """取得單場進階攻防數據（FG%、3P%、籃板、助攻、失誤、BPI 主隊勝率、本季對戰）。"""
+def get_game_detail(
+    game_id: str,
+    sport: str = Query(default="nba"),
+    league_slug: str = Query(default="nba"),
+) -> dict[str, Any]:
+    """取得單場進階攻防數據（支援 NBA 與足球四大聯賽）。"""
     if game_id.startswith("DEMO_"):
         return {
             "game_id": game_id,
             "team_stats": {},
-            "bpi_home_win_prob": 61.5,
+            "bpi_home_win_prob": 61.5 if sport == "nba" else None,
             "season_series": "模擬對戰 1-0",
-            "demo_summary": "投籃 48.5% vs 46.2% ｜ 三分 37.8% vs 35.1% ｜ 籃板 45.2 vs 43.1 ｜ 助攻 28.4 vs 25.8",
+            "demo_summary": (
+                "控球率 56% vs 44% ｜ 射門 15 vs 10 ｜ 射正 6 vs 4 ｜ 角球 7 vs 4"
+                if sport == "soccer"
+                else "投籃 48.5% vs 46.2% ｜ 三分 37.8% vs 35.1% ｜ 籃板 45.2 vs 43.1 ｜ 助攻 28.4 vs 25.8"
+            ),
         }
 
     now_mono = time.monotonic()
@@ -214,7 +240,10 @@ def get_game_detail(game_id: str) -> dict[str, Any]:
         if now_mono - cached_at < DETAIL_TTL_SECONDS:
             return {"game_id": game_id, **detail}
 
-    detail = fetcher.fetch_game_detail(game_id)
+    if sport == "soccer":
+        detail = soccer_fetcher.fetch_game_detail(game_id, league_slug)
+    else:
+        detail = fetcher.fetch_game_detail(game_id)
     if detail:
         _DETAIL_CACHE[game_id] = (now_mono, detail)
     return {"game_id": game_id, **detail}
@@ -263,12 +292,23 @@ def calculate_ev_endpoint(req: CalculateRequest) -> JSONResponse:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    copy_text = format_betting_copy_text(game, pred)
     if req.save_log:
         raw = game.get("raw") or {}
-        matchup_zh = f"{raw.get('away_short') or game.get('away_team')} @ {raw.get('home_short') or game.get('home_team')}"
+        is_soccer = pred.sport == "soccer"
+        h_s = str(raw.get("home_short") or game.get("home_team"))
+        a_s = str(raw.get("away_short") or game.get("away_team"))
+        matchup_zh = f"{h_s} vs {a_s}" if is_soccer else f"{a_s} @ {h_s}"
+        is_final = str(raw.get("game_state", "")) == "post"
         db.save_analysis_log(
             {
                 "game_id": req.game_id,
+                "sport": pred.sport,
+                "league_slug": game.get("league_slug") or ("eng.1" if is_soccer else "nba"),
+                "league_name": pred.league_name,
+                "game_date": game.get("game_date", ""),
+                "home_team": game.get("home_team", ""),
+                "away_team": game.get("away_team", ""),
                 "matchup": matchup_zh,
                 "home_b2b": req.home_b2b,
                 "away_b2b": req.away_b2b,
@@ -282,16 +322,95 @@ def calculate_ev_endpoint(req: CalculateRequest) -> JSONResponse:
                 "win_probability": pred.win_probability,
                 "ev_percent": pred.ev_percent,
                 "kelly_fraction_pct": pred.kelly_fraction_pct,
+                "evaluated_side": pred.evaluated_side,
+                "evaluated_side_label": pred.evaluated_side_label,
+                "odds_source": pred.odds_source,
+                "predicted_total": pred.predicted_total,
+                "total_side_label": pred.total_side_label,
+                "total_ev_percent": pred.total_ev_percent,
                 "recommendation": pred.recommendation,
+                "actual_home_score": raw.get("home_score") if is_final else None,
+                "actual_away_score": raw.get("away_score") if is_final else None,
+                "actual_status": game.get("status", "") if is_final else "未完賽",
+                "is_final": is_final,
+                "copy_summary": copy_text,
             }
         )
 
     return JSONResponse(
         {
             "prediction": asdict(pred),
+            "copy_text": copy_text,
             "bookmaker_evals": [asdict(ev) for ev in bm_evals],
         }
     )
+
+
+@app.get("/api/history")
+def list_history(
+    sport: str = Query(default="all", pattern="^(all|nba|soccer)$"),
+    outcome: str = Query(default="all", pattern="^(all|settled|pending)$"),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict[str, Any]:
+    """查詢歷史分析結果、實際賽果與命中率／ROI 統計。"""
+    s_arg = None if sport == "all" else sport
+    o_arg = None if outcome == "all" else outcome
+    return {
+        "stats": db.get_analysis_stats(sport=s_arg),
+        "logs": db.get_analysis_logs(sport=s_arg, outcome_filter=o_arg, limit=limit),
+    }
+
+
+@app.post("/api/history/sync")
+def sync_history_results() -> dict[str, Any]:
+    """向 ESPN 查詢所有待開獎紀錄之最終比分並自動對獎結算。"""
+    pending = db.get_analysis_logs(outcome_filter="pending", limit=100)
+    cache: dict[tuple[str, str, str], tuple[int, int, str] | None] = {}
+    checked = 0
+    settled = 0
+    for rec in pending:
+        gid = str(rec.get("game_id") or "")
+        sport = str(rec.get("sport") or "nba")
+        slug = str(rec.get("league_slug") or "nba")
+        if not gid or gid.startswith("DEMO_"):
+            continue
+        checked += 1
+        key = (sport, slug, gid)
+        if key not in cache:
+            cache[key] = soccer_fetcher.fetch_event_final_score(
+                sport=sport, league_slug=slug, game_id=gid
+            )
+        res = cache[key]
+        if res is not None:
+            h_sc, a_sc, st_zh = res
+            if db.settle_analysis_log(
+                int(rec["id"]),
+                actual_home_score=h_sc,
+                actual_away_score=a_sc,
+                actual_status=st_zh,
+            ):
+                settled += 1
+    return {"checked": checked, "settled": settled, "stats": db.get_analysis_stats()}
+
+
+@app.post("/api/history/{log_id}/settle")
+def manual_settle_history(log_id: int, req: SettleHistoryRequest) -> dict[str, Any]:
+    ok = db.settle_analysis_log(
+        log_id,
+        actual_home_score=req.actual_home_score,
+        actual_away_score=req.actual_away_score,
+        actual_status=req.actual_status,
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="找不到該筆歷史紀錄")
+    return {"settled": True, "stats": db.get_analysis_stats()}
+
+
+@app.delete("/api/history/{log_id}")
+def delete_history(log_id: int) -> dict[str, Any]:
+    if not db.delete_analysis_log(log_id):
+        raise HTTPException(status_code=404, detail="找不到該筆歷史紀錄")
+    return {"deleted": True}
 
 
 @app.get("/api/settings")
