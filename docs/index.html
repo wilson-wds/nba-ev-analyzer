@@ -379,25 +379,25 @@
   <header class="topbar">
     <div class="topbar-row">
       <div class="brand">
-        <span class="brand-title">NBA &amp; 足球數據情報儀</span>
-        <span class="brand-ver">v2.6</span>
+        <span class="brand-title">台灣運彩全運動情報儀</span>
+        <span class="brand-ver">v2.7</span>
       </div>
       <div class="icon-actions">
+        <button id="btnSourceToggle" class="icon-btn active" onclick="toggleDataSourceClient()">🇹🇼 運彩</button>
         <button class="icon-btn" onclick="openDailyA4ReportClient()">📑 A4</button>
         <button class="icon-btn" onclick="openGuideModal()">❓</button>
         <button id="btnLicensePill" class="lic-pill" onclick="openLicenseModal()">🔑</button>
-        <button id="btnAutoRefresh" class="icon-btn" onclick="toggleAutoRefresh()">⏱ 60s</button>
-        <button class="icon-btn" onclick="openSettings()">⚙</button>
+        <button id="btnAutoRefresh" class="icon-btn" onclick="toggleAutoRefresh()">⏱</button>
         <button class="icon-btn" onclick="loadGames(currentMode, true)">↻</button>
       </div>
     </div>
     <div class="league-bar">
-      <button class="league-btn active" data-league="nba" onclick="switchLeague('nba')">🏀 NBA</button>
-      <button class="league-btn" data-league="soccer_all" onclick="switchLeague('soccer_all')">⚽ 全部</button>
+      <button class="league-btn active" data-league="tw_all" onclick="switchLeague('tw_all')">🇹🇼 2關內</button>
+      <button class="league-btn" data-league="nba" onclick="switchLeague('nba')">🏀 NBA</button>
+      <button class="league-btn" data-league="soccer_all" onclick="switchLeague('soccer_all')">⚽ 足球</button>
       <button class="league-btn" data-league="eng.1" onclick="switchLeague('eng.1')">英超</button>
       <button class="league-btn" data-league="esp.1" onclick="switchLeague('esp.1')">西甲</button>
       <button class="league-btn" data-league="ger.1" onclick="switchLeague('ger.1')">德甲</button>
-      <button class="league-btn" data-league="ita.1" onclick="switchLeague('ita.1')">義甲</button>
     </div>
     <div class="tabs">
       <button class="tab-btn active" data-mode="today" onclick="switchMode('today')">今日即時</button>
@@ -419,7 +419,13 @@
     </div>
 
     <section id="listView" class="list-view">
-      <div id="gamesList" class="loading-box">正在同步 ESPN 即時比分、盤口與進階數據...</div>
+      <div class="seg-group" style="margin:0 0 8px;">
+        <button class="seg-btn active" data-pfilter="all" onclick="setParlayFilterClient('all')">全部 2 關內</button>
+        <button class="seg-btn" data-pfilter="single" onclick="setParlayFilterClient('single')">★ 僅看單場</button>
+        <button class="seg-btn" data-pfilter="parlay2" onclick="setParlayFilterClient('parlay2')">須過 2 關</button>
+      </div>
+      <div id="sportFilterBar" class="badges" style="margin:0 0 10px;"></div>
+      <div id="gamesList" class="loading-box">正在載入台灣運彩全運動 2 關內情報與即時數據...</div>
     </section>
 
     <section id="detailView" class="detail-view">
@@ -503,6 +509,7 @@
           </table>
         </div>
         <div id="dTrendsBox" class="adv-box" style="margin-top:8px;">正在載入本機盤口快照與近期趨勢...</div>
+        <div id="dTwNewsBox" class="adv-box" style="display:none;margin-top:8px;border:1px solid var(--yellow);background:#1d1a0f;color:var(--white);"></div>
       </div>
 
       <div class="card">
@@ -734,6 +741,6 @@
     </div>
   </div>
 
-  <script src="./app.js?v=2.6.1"></script>
+  <script src="./app.js?v=2.7.0"></script>
 </body>
 </html>
