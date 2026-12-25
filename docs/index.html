@@ -10,7 +10,7 @@
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="apple-touch-icon" href="./icon.svg" />
-  <title>NBA & 足球四大聯賽 運彩 EV 分析儀</title>
+  <title>NBA &amp; 足球四大聯賽 賽前客觀數據情報分析儀</title>
   <style>
     :root {
       --bg-main: #121212;
@@ -358,8 +358,8 @@
   </style>
 </head>
 <body>
-  <!-- 一機一碼授權啟用閘門 -->
-  <div id="licenseGate" class="lic-gate">
+  <!-- 一機一碼授權啟用閘門（v2.6 起預設關閉，改採進入後按需解鎖） -->
+  <div id="licenseGate" class="lic-gate unlocked" style="display:none;">
     <div class="lic-card">
       <div class="lic-title">NBA 運彩分析儀 — 授權啟用</div>
       <p class="lic-desc">
@@ -379,12 +379,13 @@
   <header class="topbar">
     <div class="topbar-row">
       <div class="brand">
-        <span class="brand-title">NBA &amp; 足球分析儀</span>
-        <span class="brand-ver">v2.5</span>
+        <span class="brand-title">NBA &amp; 足球數據情報儀</span>
+        <span class="brand-ver">v2.6</span>
       </div>
       <div class="icon-actions">
-        <button class="icon-btn" onclick="openGuideModal()">❓ 說明</button>
-        <button id="btnLicensePill" class="lic-pill" onclick="openLicenseModal()">🔑 授權</button>
+        <button class="icon-btn" onclick="openDailyA4ReportClient()">📑 A4</button>
+        <button class="icon-btn" onclick="openGuideModal()">❓</button>
+        <button id="btnLicensePill" class="lic-pill" onclick="openLicenseModal()">🔑</button>
         <button id="btnAutoRefresh" class="icon-btn" onclick="toggleAutoRefresh()">⏱ 60s</button>
         <button class="icon-btn" onclick="openSettings()">⚙</button>
         <button class="icon-btn" onclick="loadGames(currentMode, true)">↻</button>
@@ -407,6 +408,11 @@
   </header>
 
   <main class="container">
+    <div id="modeStatusBar" style="display:flex;align-items:center;justify-content:space-between;gap:8px;background:#1d1a0f;border:1px solid var(--yellow);border-radius:10px;padding:8px 12px;margin-bottom:8px;font-size:12px;">
+      <span id="modeStatusText" style="color:var(--yellow);font-weight:800;">目前為體驗模式（免費瀏覽賽程＋第 1 場完整示範）</span>
+      <button id="btnModeUnlock" class="mini-btn" onclick="openLicenseModal()">🔓 立即開通完整版</button>
+    </div>
+
     <div class="status-strip">
       <span id="sourcePill" class="source-pill">初始化</span>
       <span id="statusText" style="flex:1">準備連線載入 NBA 即時比分與賠率...</span>
@@ -419,6 +425,7 @@
     <section id="detailView" class="detail-view">
       <div class="detail-bar">
         <button class="back-btn" onclick="closeDetail()">← 返回賽程列表</button>
+        <button class="mini-btn" onclick="openSingleA4ReportClient()">📄 單場 A4 情報</button>
         <span id="detailStartTime" style="font-size:11px;color:var(--text-muted)"></span>
       </div>
 
@@ -462,6 +469,42 @@
         <div id="dAdvanced" class="adv-box">正在載入進階攻防數據...</div>
       </div>
 
+      <!-- 未開通場次鎖定卡片 -->
+      <div id="detailLockedCard" class="card" style="display:none;border:1.5px solid var(--yellow);text-align:center;padding:22px 16px;">
+        <div style="font-size:16px;font-weight:900;color:var(--yellow);margin-bottom:8px;">🔒 此場完整進階分析與模型指標為【完整版專屬】</div>
+        <div style="font-size:12px;color:var(--text-sec);line-height:1.7;margin-bottom:14px;">
+          體驗模式可免費瀏覽全部賽程、基本戰績、盤口與第 1 場完整示範。<br />
+          輸入開通碼即可立即解鎖全場次：<br />
+          • 模型估算分差 / 盤口偏差值 (Edge) / 勝率與 EV% / 1/4 凱利比例<br />
+          • 球隊 vs 球隊四要素（eFG% / TOV% / ORB% / FTr）與傷兵影響權重<br />
+          • 多莊家比價、歷史過盤追蹤與一鍵匯出 A4 情報表
+        </div>
+        <button class="cta-btn" style="margin-top:0;max-width:280px;" onclick="openLicenseModal('輸入開通碼即可立即解鎖此場與當日全場次進階分析！')">🔓 輸入開通碼解鎖完整版</button>
+      </div>
+
+      <div id="detailProWrap">
+      <div class="card">
+        <div class="card-title">
+          <span>數據情報對比面板（球隊 vs 球隊）</span>
+          <button class="mini-btn" onclick="openSingleA4ReportClient()">📄 匯出 A4</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th id="intelColAway">客隊</th>
+                <th>客觀數據指標（賽事研究）</th>
+                <th id="intelColHome">主隊</th>
+              </tr>
+            </thead>
+            <tbody id="dIntelBody">
+              <tr><td colspan="3" style="color:var(--text-muted)">載入四要素與近 5/10 場數據中...</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div id="dTrendsBox" class="adv-box" style="margin-top:8px;">正在載入本機盤口快照與近期趨勢...</div>
+      </div>
+
       <div class="card">
         <div class="card-title">
           <span id="dInjTitle">傷病情報摘要</span>
@@ -472,14 +515,14 @@
 
       <div class="card">
         <div class="card-title">
-          <span>國際莊家即時盤口與 EV%</span>
+          <span>市場盤口對照與統計 EV%</span>
           <span id="dOddsHint" style="font-size:11px;color:var(--text-muted);font-weight:500;"></span>
         </div>
         <div id="dBookmakers"></div>
       </div>
 
       <div class="card">
-        <div class="card-title"><span>變數微調與期望值精算機</span></div>
+        <div class="card-title"><span>變數微調與客觀統計精算機</span></div>
 
         <div class="toggle-row">
           <label class="check-pill">
@@ -520,32 +563,32 @@
         </div>
 
         <div class="seg-group">
-          <button class="seg-btn active" data-side="auto" onclick="setBetSide('auto')">自動找價值方</button>
-          <button class="seg-btn" data-side="home" onclick="setBetSide('home')">押主隊盤口</button>
-          <button class="seg-btn" data-side="away" onclick="setBetSide('away')">押客隊盤口</button>
+          <button class="seg-btn active" data-side="auto" onclick="setBetSide('auto')">自動檢視偏差方</button>
+          <button class="seg-btn" data-side="home" onclick="setBetSide('home')">檢視主隊盤口</button>
+          <button class="seg-btn" data-side="away" onclick="setBetSide('away')">檢視客隊盤口</button>
         </div>
 
-        <button class="cta-btn" onclick="recalculate(true, true)">即時計算並寫入紀錄</button>
+        <button class="cta-btn" onclick="recalculate(true, true)">即時計算並寫入統計紀錄</button>
         <div id="calcError" class="err-msg"></div>
 
         <div class="metrics-grid">
           <div class="metric-box">
-            <div class="m-label">預測分差（主 - 客）</div>
+            <div class="m-label">模型估算分差（主 - 客）</div>
             <div id="mMargin" class="m-val" style="color:var(--yellow)">--</div>
             <div id="mMarginSub" class="m-sub">--</div>
           </div>
           <div class="metric-box">
-            <div class="m-label">盤口價值差（Edge）</div>
+            <div class="m-label">盤口偏差值（Edge）</div>
             <div id="mEdge" class="m-val">--</div>
             <div id="mEdgeSub" class="m-sub">--</div>
           </div>
           <div class="metric-box">
-            <div class="m-label">模型勝率 / 期望值 EV%</div>
+            <div class="m-label">模型統計勝率 / EV%</div>
             <div id="mEv" class="m-val">--</div>
             <div id="mEvSub" class="m-sub">--</div>
           </div>
           <div class="metric-box">
-            <div class="m-label">1/4 凱利建議注碼</div>
+            <div class="m-label">1/4 凱利風險比例（參考）</div>
             <div id="mKelly" class="m-val" style="color:var(--yellow)">--</div>
             <div id="mKellySub" class="m-sub">--</div>
           </div>
@@ -553,13 +596,14 @@
 
         <div id="resultBanner" class="banner">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-            <div id="bRec" class="banner-main" style="flex:1">填入盤口讓分與賠率後點擊即時計算。</div>
-            <button id="btnCopyRec" class="mini-btn" onclick="copyRecommendationText()">📋 複製建議投注</button>
+            <div id="bRec" class="banner-main" style="flex:1">填入盤口讓分與賠率後點擊即時計算（僅供賽事研究參考）。</div>
+            <button id="btnCopyRec" class="mini-btn" onclick="copyRecommendationText()">📋 複製客觀情報</button>
           </div>
-          <div id="bTotal" class="banner-total">大小分模型預測：--</div>
-          <div id="bBreak" class="banner-break">全因子模型拆解：--</div>
-          <textarea id="copyPreviewBox" class="copy-box" readonly placeholder="完成計算後將顯示可直接複製的建議投注摘要..."></textarea>
+          <div id="bTotal" class="banner-total">大小分統計參考：--</div>
+          <div id="bBreak" class="banner-break">客觀因子拆解：--</div>
+          <textarea id="copyPreviewBox" class="copy-box" readonly placeholder="完成計算後將顯示可複製的客觀數據情報摘要..."></textarea>
         </div>
+      </div>
       </div>
     </section>
 
@@ -605,7 +649,7 @@
       <div id="historyList"></div>
     </section>
 
-    <div class="footer-note">NBA &amp; 足球四大聯賽運彩分析儀 v2.5｜數據模型僅供機率分析參考</div>
+    <div class="footer-note">NBA &amp; 足球四大聯賽 賽前客觀數據情報分析儀 v2.6｜所有數據、四要素與歷史統計僅供賽事研究參考</div>
   </main>
 
   <!-- 使用說明彈窗 -->
@@ -662,26 +706,34 @@
     </div>
   </div>
 
-  <!-- 授權狀態與續約彈窗 -->
+  <!-- 開通完整版 / 授權狀態與續約彈窗 -->
   <div id="licenseModal" class="modal-backdrop">
     <div class="modal">
-      <h3>一機一碼授權狀態與續約</h3>
+      <h3 id="licModalTitle">🔓 開通完整版 / 授權狀態管理</h3>
+      <p id="licModalPrompt" style="font-size:12px;color:var(--yellow);margin-bottom:8px;"></p>
+      <div style="background:#1b1910;border:1px solid var(--yellow);border-radius:10px;padding:9px 11px;font-size:11.5px;color:var(--text-sec);line-height:1.6;margin-bottom:10px;">
+        <b style="color:var(--yellow);">★ 開通完整版立即解鎖：</b><br />
+        • 當日 NBA ＋ 歐洲足球四大聯賽全場次 EV% 與勝率精算<br />
+        • 四要素（eFG%/TOV%/ORB%/FTr）、近 5/10 場效率與傷兵權重<br />
+        • 歷史對獎統計追蹤 ＆ 一鍵匯出 A4 單頁情報表<br />
+        <span style="color:var(--text-muted);">聯絡作者取得開通碼：請複製下方裝置識別碼私訊作者（Threads / LINE）。</span>
+      </div>
       <p id="licModalInfo" style="background:var(--bg-panel);padding:10px;border-radius:10px;"></p>
       <div style="margin-bottom:10px;">
-        <button class="mini-btn sec" onclick="copyDeviceCode('licModalStatus')">複製裝置碼（續約傳給賣家）</button>
+        <button class="mini-btn sec" onclick="copyDeviceCode('licModalStatus')">一鍵複製裝置識別碼（傳給作者開通）</button>
       </div>
       <div class="field">
-        <label>更換／貼上續約新憑證（NBA1.開頭）：</label>
-        <textarea id="modalTokenInput" class="lic-textarea" style="min-height:68px;" placeholder="貼上新憑證..."></textarea>
+        <label>輸入授權碼 / 開通碼（NBA1.開頭）：</label>
+        <textarea id="modalTokenInput" class="lic-textarea" style="min-height:68px;" placeholder="貼上 NBA1.xxxxx.xxxxx 授權開通碼..."></textarea>
       </div>
       <div id="licModalStatus" class="lic-status" style="color:var(--yellow);"></div>
       <div class="modal-actions">
-        <button class="cta-btn" style="margin-top:0;padding:10px;" onclick="handleActivateLicense('modalTokenInput', 'licModalStatus')">驗證並更新</button>
-        <button class="icon-btn" style="justify-content:center;height:40px;" onclick="closeLicenseModal()">關閉</button>
+        <button class="cta-btn" style="margin-top:0;padding:10px;" onclick="handleActivateLicense('modalTokenInput', 'licModalStatus')">驗證開通</button>
+        <button class="icon-btn" style="justify-content:center;height:40px;" onclick="closeLicenseModal()">稍後再說</button>
       </div>
     </div>
   </div>
 
-  <script src="./app.js"></script>
+  <script src="./app.js?v=2.6.1"></script>
 </body>
 </html>
