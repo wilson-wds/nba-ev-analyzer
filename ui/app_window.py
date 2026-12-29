@@ -14,6 +14,7 @@ import logging
 import queue
 import threading
 import tkinter as tk
+import webbrowser
 from datetime import datetime, timedelta, timezone
 from tkinter import messagebox
 from typing import Any
@@ -30,9 +31,15 @@ from engine.predictor import (
     evaluate_from_game_dict,
     format_betting_copy_text,
 )
+from engine.report_exporter import (
+    build_daily_slate_a4_html,
+    build_single_game_a4_html,
+    export_html_to_file,
+)
 from license_manager import LicenseStatus, load_saved_license_status
 from scrapers.nba_fetcher import FetchResult, NBAFetcher, localize_game_dict
 from scrapers.soccer_fetcher import SoccerFetcher
+from ui.backtest_dialog import BacktestDialog
 from ui.dialogs import HistoryDialog, UserGuideDialog
 from ui.license_dialog import LicenseInfoDialog
 
@@ -63,14 +70,18 @@ class NBAAnalyzerApp(ctk.CTk):
         self.soccer_fetcher = SoccerFetcher(db=self.db)
         self.license_status = license_status
 
-        self.active_league_key: str = "nba"  # "nba" | "soccer_all" | "eng.1" | "esp.1" | "ger.1" | "ita.1"
+        self.active_league_key: str = "tw_all"  # "tw_all" | "nba" | "soccer_all" | "eng.1" | "esp.1" | "ger.1" | "ita.1"
         self._last_copy_text: str = ""
         self._last_prediction: PredictionResult | None = None
         self._last_fetch_upcoming: bool = False
 
+        self._all_games: list[dict[str, Any]] = []
         self.games: list[dict[str, Any]] = []
+        self.active_sport_filter: str = "all"   # 動態球種篩選
+        self.active_parlay_filter: str = "all"  # "all" | "single" | "parlay2"
+        self._sport_filter_buttons: dict[str, ctk.CTkButton] = {}
         self.selected_game: dict[str, Any] | None = None
-        self._game_buttons: dict[str, ctk.CTkButton] = {}
+        self._game_buttons: dict[str, Any] = {}
         self._detail_cache: dict[str, dict[str, Any]] = {}
         self._is_fetching: bool = False
         self._last_fetch_date: str | None = None
@@ -94,7 +105,9 @@ class NBAAnalyzerApp(ctk.CTk):
         self.home_b2b_var = tk.BooleanVar(value=False)
         self.away_b2b_var = tk.BooleanVar(value=False)
         self.auto_refresh_var = tk.BooleanVar(value=False)
-        self.bet_side_var = tk.StringVar(value="自動找價值方")
+        self.prefer_tw_json_var = tk.BooleanVar(value=True)
+        self.parlay_filter_var = tk.StringVar(value="全部")
+        self.bet_side_var = tk.StringVar(value="自動檢視偏差方")
 
         self._build_layout()
         self._load_initial_cache()
@@ -131,7 +144,7 @@ class NBAAnalyzerApp(ctk.CTk):
         sidebar.grid(row=0, column=0, sticky="nsew")
         sidebar.grid_propagate(False)
         sidebar.grid_columnconfigure(0, weight=1)
-        sidebar.grid_rowconfigure(5, weight=1)
+        sidebar.grid_rowconfigure(7, weight=1)
 
         # 標題區
         header = ctk.CTkFrame(sidebar, fg_color="transparent")
@@ -139,15 +152,15 @@ class NBAAnalyzerApp(ctk.CTk):
 
         ctk.CTkLabel(
             header,
-            text="NBA & 足球運彩分析儀",
-            font=ctk.CTkFont(family=FONT_FAMILY, size=19, weight="bold"),
+            text="NBA & 足球 賽前數據情報儀",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=18, weight="bold"),
             text_color=c["accent_yellow"],
             anchor="w",
         ).pack(fill="x")
 
         ctk.CTkLabel(
             header,
-            text="NBA ＋ 足球四大聯賽 ｜ 即時比分 ｜ 歷史對獎",
+            text="客觀基本面 ｜ 四要素效率 ｜ 歷史統計研究",
             font=ctk.CTkFont(family=FONT_FAMILY, size=11),
             text_color=c["text_muted"],
             anchor="w",
@@ -160,12 +173,12 @@ class NBAAnalyzerApp(ctk.CTk):
 
         self._league_buttons: dict[str, ctk.CTkButton] = {}
         league_items = [
+            ("tw_all", "🇹🇼 全部2關內"),
             ("nba", "🏀 NBA"),
-            ("soccer_all", "⚽ 足球全部"),
+            ("soccer_all", "⚽ 足球"),
             ("eng.1", "英超"),
             ("esp.1", "西甲"),
             ("ger.1", "德甲"),
-            ("ita.1", "義甲"),
         ]
         for idx, (l_key, l_label) in enumerate(league_items):
             r, col = divmod(idx, 3)
@@ -253,7 +266,7 @@ class NBAAnalyzerApp(ctk.CTk):
 
         self.btn_odds_settings = ctk.CTkButton(
             btn_frame,
-            text="多莊家賠率設定 (Bet365 / Pinnacle)",
+            text="多莊家盤口設定 (Bet365 / Pinnacle)",
             font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
             fg_color="#262626",
             hover_color=c["button_secondary_hover"],
@@ -263,11 +276,65 @@ class NBAAnalyzerApp(ctk.CTk):
             height=28,
             command=self._open_odds_settings_dialog,
         )
-        self.btn_odds_settings.grid(row=3, column=0, columnspan=2, sticky="ew")
+        self.btn_odds_settings.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 6))
 
-        # 自動刷新開關
+        self.btn_export_single_a4 = ctk.CTkButton(
+            btn_frame,
+            text="📄 匯出單場 A4 情報",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            fg_color="#141414",
+            hover_color="#2A2A2A",
+            border_width=1,
+            border_color=c["accent_yellow"],
+            text_color=c["accent_yellow"],
+            height=28,
+            command=self._export_single_a4_report,
+        )
+        self.btn_export_single_a4.grid(row=4, column=0, sticky="ew", padx=(0, 3))
+
+        self.btn_export_daily_a4 = ctk.CTkButton(
+            btn_frame,
+            text="📑 匯出當日 A4 總覽",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            fg_color="#141414",
+            hover_color="#2A2A2A",
+            border_width=1,
+            border_color=c["text_primary"],
+            text_color=c["text_primary"],
+            height=28,
+            command=self._export_daily_a4_report,
+        )
+        self.btn_export_daily_a4.grid(row=4, column=1, sticky="ew", padx=(3, 0))
+
+        self.btn_backtest = ctk.CTkButton(
+            btn_frame,
+            text="📈 策略回測・ROI 與資金曲線",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            fg_color="#143322",
+            hover_color="#1B4730",
+            border_width=1,
+            border_color=c["positive_green"],
+            text_color="#86EFAC",
+            height=30,
+            command=self._open_backtest_dialog,
+        )
+        self.btn_backtest.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+
+        # 資料來源切換（台灣運彩 JSON vs ESPN 國際盤）與自動刷新開關
         auto_row = ctk.CTkFrame(sidebar, fg_color="transparent")
         auto_row.grid(row=3, column=0, sticky="ew", padx=16, pady=(4, 2))
+        self.sw_prefer_tw_json = ctk.CTkSwitch(
+            auto_row,
+            text="優先台灣運彩過2關 JSON（關＝ESPN）",
+            variable=self.prefer_tw_json_var,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            text_color=c["accent_yellow"],
+            progress_color=c["accent_yellow"],
+            button_color="#FFFFFF",
+            command=self._on_toggle_tw_json_source,
+        )
+        self.sw_prefer_tw_json.pack(anchor="w", pady=(0, 4))
+
         self.sw_auto_refresh = ctk.CTkSwitch(
             auto_row,
             text="每 60 秒自動刷新即時比分",
@@ -280,6 +347,25 @@ class NBAAnalyzerApp(ctk.CTk):
         )
         self.sw_auto_refresh.pack(anchor="w")
 
+        # 過關條件快速篩選（全部 / 僅看單場 / 須過2關）
+        self.seg_parlay_filter = ctk.CTkSegmentedButton(
+            sidebar,
+            values=["全部", "僅看單場", "須過2關"],
+            variable=self.parlay_filter_var,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            selected_color=c["accent_yellow"],
+            selected_hover_color=c["accent_yellow_hover"],
+            text_color=c["text_primary"],
+            unselected_color=c["bg_input"],
+            unselected_hover_color=c["button_secondary_hover"],
+            command=self._on_parlay_filter_changed,
+        )
+        self.seg_parlay_filter.grid(row=4, column=0, sticky="ew", padx=14, pady=(4, 2))
+
+        # 動態運動分類篩選列（依 JSON 實際包含之球種自動產生）
+        self.sport_filter_frame = ctk.CTkFrame(sidebar, fg_color="transparent")
+        self.sport_filter_frame.grid(row=5, column=0, sticky="ew", padx=14, pady=(2, 2))
+
         # 賽程數量標題
         self.lbl_game_count = ctk.CTkLabel(
             sidebar,
@@ -288,7 +374,7 @@ class NBAAnalyzerApp(ctk.CTk):
             text_color=c["text_secondary"],
             anchor="w",
         )
-        self.lbl_game_count.grid(row=4, column=0, sticky="ew", padx=16, pady=(4, 4))
+        self.lbl_game_count.grid(row=6, column=0, sticky="ew", padx=16, pady=(2, 4))
 
         # 可捲動賽程列表
         self.games_scroll = ctk.CTkScrollableFrame(
@@ -298,7 +384,7 @@ class NBAAnalyzerApp(ctk.CTk):
             border_width=1,
             border_color=c["border"],
         )
-        self.games_scroll.grid(row=5, column=0, sticky="nsew", padx=12, pady=(0, 12))
+        self.games_scroll.grid(row=7, column=0, sticky="nsew", padx=12, pady=(0, 12))
         self.games_scroll.grid_columnconfigure(0, weight=1)
 
     def _build_right_workspace(self) -> None:
@@ -311,9 +397,94 @@ class NBAAnalyzerApp(ctk.CTk):
         self.right_scroll.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
         self.right_scroll.grid_columnconfigure(0, weight=1)
 
+        self._build_mode_status_banner(self.right_scroll)
         self._build_scoreboard_and_stats_card(self.right_scroll)
+        self._build_locked_detail_card(self.right_scroll)
+        self._build_intel_comparison_card(self.right_scroll)
         self._build_bookmakers_and_adjust_card(self.right_scroll)
         self._build_ev_calculator_card(self.right_scroll)
+        self._update_license_banner()
+
+    def _build_mode_status_banner(self, parent: ctk.CTkFrame) -> None:
+        c = config.COLORS
+        self.mode_banner = ctk.CTkFrame(
+            parent,
+            fg_color="#1D1A0F",
+            corner_radius=8,
+            border_width=1,
+            border_color=c["accent_yellow"],
+        )
+        self.mode_banner.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 2))
+        self.mode_banner.grid_columnconfigure(0, weight=1)
+
+        self.lbl_mode_status = ctk.CTkLabel(
+            self.mode_banner,
+            text="目前為體驗模式（可免費瀏覽賽程列表＋第 1 場完整示範）",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color=c["accent_yellow"],
+            anchor="w",
+        )
+        self.lbl_mode_status.grid(row=0, column=0, sticky="ew", padx=12, pady=7)
+
+        self.btn_mode_unlock = ctk.CTkButton(
+            self.mode_banner,
+            text="🔓 立即開通完整版",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            fg_color=c["accent_yellow"],
+            hover_color=c["accent_yellow_hover"],
+            text_color=c["text_on_yellow"],
+            height=28,
+            width=145,
+            command=lambda: self._open_license_info(),
+        )
+        self.btn_mode_unlock.grid(row=0, column=1, padx=(8, 12), pady=6)
+
+    def _build_locked_detail_card(self, parent: ctk.CTkFrame) -> None:
+        c = config.COLORS
+        self.locked_detail_card = ctk.CTkFrame(
+            parent,
+            fg_color="#17171A",
+            corner_radius=12,
+            border_width=2,
+            border_color=c["accent_yellow"],
+        )
+        self.locked_detail_card.grid(row=2, column=0, sticky="ew", padx=14, pady=10)
+        self.locked_detail_card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            self.locked_detail_card,
+            text="🔒 此場完整進階分析與模型指標為【完整版專屬】",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=16, weight="bold"),
+            text_color=c["accent_yellow"],
+        ).grid(row=0, column=0, padx=20, pady=(20, 6))
+
+        ctk.CTkLabel(
+            self.locked_detail_card,
+            text=(
+                "體驗模式可免費檢視所有賽程、基本戰績、盤口與第 1 場完整示範。\n"
+                "輸入授權開通碼即可立即解鎖全場次：\n"
+                "• 模型預測分差 / 盤口偏差值 (Edge) / 勝率與期望值 (EV%) / 1/4 凱利比例\n"
+                "• 球隊 vs 球隊四要素（eFG% / TOV% / ORB% / FTr）與近 5・10 場效率對比\n"
+                "• 傷兵影響權重明細、多莊家比價、歷史統計追蹤與 A4 情報表匯出"
+            ),
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            text_color=c["text_secondary"],
+            justify="center",
+        ).grid(row=1, column=0, padx=24, pady=(0, 14))
+
+        ctk.CTkButton(
+            self.locked_detail_card,
+            text="🔓 輸入開通碼立即解鎖完整版",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
+            fg_color=c["accent_yellow"],
+            hover_color=c["accent_yellow_hover"],
+            text_color=c["text_on_yellow"],
+            height=40,
+            width=260,
+            command=lambda: self._open_license_info("輸入開通碼即可立即解鎖此場與當日全場次進階分析！"),
+        ).grid(row=2, column=0, pady=(0, 20))
+
+        self.locked_detail_card.grid_remove()
 
     # ---- 右側頂部：即時記分板、各節比分與完整影響數據 ----
     def _build_scoreboard_and_stats_card(self, parent: ctk.CTkFrame) -> None:
@@ -325,7 +496,7 @@ class NBAAnalyzerApp(ctk.CTk):
             border_width=1,
             border_color=c["border"],
         )
-        card.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 8))
+        card.grid(row=1, column=0, sticky="ew", padx=14, pady=(8, 8))
         card.grid_columnconfigure(0, weight=1)
 
         # 頂部即時記分板
@@ -507,17 +678,170 @@ class NBAAnalyzerApp(ctk.CTk):
         self.txt_injuries.grid(row=5, column=0, sticky="ew", padx=16, pady=(2, 12))
         self._set_textbox_readonly(self.txt_injuries, "尚未選擇比賽。")
 
-    # ---- 右側中段：各大莊家即時賠率自動 EV 比價 + 變數微調 ----
-    def _build_bookmakers_and_adjust_card(self, parent: ctk.CTkFrame) -> None:
+    # ---- 右側中上段：數據情報對比面板（球隊 vs 球隊）＋ 歷史過盤與盤口快照 ----
+    def _build_intel_comparison_card(self, parent: ctk.CTkFrame) -> None:
         c = config.COLORS
-        card = ctk.CTkFrame(
+        self.intel_card = ctk.CTkFrame(
             parent,
             fg_color=c["bg_card"],
             corner_radius=10,
             border_width=1,
             border_color=c["border"],
         )
-        card.grid(row=1, column=0, sticky="ew", padx=14, pady=6)
+        card = self.intel_card
+        card.grid(row=2, column=0, sticky="ew", padx=14, pady=6)
+        card.grid_columnconfigure(0, weight=1)
+
+        top_row = ctk.CTkFrame(card, fg_color="transparent")
+        top_row.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 6))
+        top_row.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            top_row,
+            text="數據情報對比面板（球隊 vs 球隊：整季效率 / 近 5・10 場得失分 / 四要素）",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
+            text_color=c["accent_yellow"],
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+
+        ctk.CTkButton(
+            top_row,
+            text="📄 匯出本場 A4 情報表",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            fg_color=c["accent_yellow"],
+            hover_color=c["accent_yellow_hover"],
+            text_color=c["text_on_yellow"],
+            width=145,
+            height=26,
+            command=self._export_single_a4_report,
+        ).grid(row=0, column=1, sticky="e")
+
+        # 左右並排對比表格
+        tbl = ctk.CTkFrame(card, fg_color=c["bg_panel"], corner_radius=8)
+        tbl.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 8))
+        tbl.grid_columnconfigure(0, weight=2)
+        tbl.grid_columnconfigure(1, weight=2)
+        tbl.grid_columnconfigure(2, weight=2)
+
+        self.lbl_intel_col_away = ctk.CTkLabel(
+            tbl,
+            text="客隊：--",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color=c["accent_yellow"],
+        )
+        self.lbl_intel_col_away.grid(row=0, column=0, padx=8, pady=(8, 4))
+
+        ctk.CTkLabel(
+            tbl,
+            text="客觀數據指標（僅供賽事研究）",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            text_color=c["text_muted"],
+        ).grid(row=0, column=1, padx=8, pady=(8, 4))
+
+        self.lbl_intel_col_home = ctk.CTkLabel(
+            tbl,
+            text="主隊：--",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color=c["accent_yellow"],
+        )
+        self.lbl_intel_col_home.grid(row=0, column=2, padx=8, pady=(8, 4))
+
+        self._intel_metric_defs: list[tuple[str, str]] = [
+            ("season_ppg", "整季場均得分 / 失分"),
+            ("l5_ppg", "近 5 場平均得失分 / 總分"),
+            ("l10_ppg", "近 10 場平均得失分 / 總分"),
+            ("pace_rtg", "估算節奏 (Pace) / 攻防效率 (ORtg・DRtg)"),
+            ("four_efg_tov", "四要素：有效命中率 (eFG%) / 失誤率 (TOV%)"),
+            ("four_orb_ftr", "四要素：進攻籃板率 (ORB%) / 罰球率 (FTr)"),
+            ("shoot_splits", "傳統命中率 (FG% / 3P% / FT%)"),
+        ]
+        self._intel_rows: dict[str, tuple[ctk.CTkLabel, ctk.CTkLabel]] = {}
+        for r_idx, (m_key, m_label) in enumerate(self._intel_metric_defs, start=1):
+            pad_b = 8 if r_idx == len(self._intel_metric_defs) else 3
+            a_lbl = ctk.CTkLabel(
+                tbl,
+                text="--",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+                text_color=c["text_primary"],
+            )
+            a_lbl.grid(row=r_idx, column=0, padx=8, pady=(2, pad_b))
+
+            ctk.CTkLabel(
+                tbl,
+                text=m_label,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+                text_color=c["text_secondary"],
+            ).grid(row=r_idx, column=1, padx=8, pady=(2, pad_b))
+
+            h_lbl = ctk.CTkLabel(
+                tbl,
+                text="--",
+                font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+                text_color=c["text_primary"],
+            )
+            h_lbl.grid(row=r_idx, column=2, padx=8, pady=(2, pad_b))
+            self._intel_rows[m_key] = (a_lbl, h_lbl)
+
+        # 歷史過盤、大小分趨勢與盤口快照區
+        trend_box = ctk.CTkFrame(card, fg_color=c["bg_panel"], corner_radius=8, border_width=1, border_color=c["border"])
+        trend_box.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 12))
+        trend_box.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            trend_box,
+            text="歷史統計參考：本機盤口快照與近期得失分／大小分趨勢",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color=c["accent_yellow"],
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", padx=12, pady=(8, 2))
+
+        self.lbl_trends_summary = ctk.CTkLabel(
+            trend_box,
+            text="選擇賽事後自動彙整本機 SQLite 歷史過盤、得失分分布與盤口快照。",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+            text_color=c["text_secondary"],
+            anchor="w",
+            justify="left",
+        )
+        self.lbl_trends_summary.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
+
+        # 台灣運彩過關提醒與外部情報摘要區塊（隨 intel_card 於未開通時自動鎖定隱藏）
+        self.news_summary_box = ctk.CTkFrame(card, fg_color="#1D1A0F", corner_radius=8, border_width=1, border_color=c["accent_yellow"])
+        self.news_summary_box.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 12))
+        self.news_summary_box.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            self.news_summary_box,
+            text="📰 台灣運彩過關標的提醒 ＆ 外部情報摘要",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            text_color=c["accent_yellow"],
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", padx=12, pady=(8, 2))
+
+        self.lbl_news_summary = ctk.CTkLabel(
+            self.news_summary_box,
+            text="",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            text_color=c["text_primary"],
+            anchor="w",
+            justify="left",
+            wraplength=820,
+        )
+        self.lbl_news_summary.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 10))
+        self.news_summary_box.grid_remove()
+
+    # ---- 右側中段：各大莊家即時盤口對照與變數微調 ----
+    def _build_bookmakers_and_adjust_card(self, parent: ctk.CTkFrame) -> None:
+        c = config.COLORS
+        self.bookmakers_card = ctk.CTkFrame(
+            parent,
+            fg_color=c["bg_card"],
+            corner_radius=10,
+            border_width=1,
+            border_color=c["border"],
+        )
+        card = self.bookmakers_card
+        card.grid(row=3, column=0, sticky="ew", padx=14, pady=6)
         card.grid_columnconfigure((0, 1, 2, 3), weight=1)
 
         # 多莊家即時盤口比價標題
@@ -626,19 +950,20 @@ class NBAAnalyzerApp(ctk.CTk):
     # ---- 右側下段：運彩盤口與 EV 計算機 ----
     def _build_ev_calculator_card(self, parent: ctk.CTkFrame) -> None:
         c = config.COLORS
-        card = ctk.CTkFrame(
+        self.ev_card = ctk.CTkFrame(
             parent,
             fg_color=c["bg_card"],
             corner_radius=10,
             border_width=1,
             border_color=c["border"],
         )
-        card.grid(row=2, column=0, sticky="ew", padx=14, pady=(6, 14))
+        card = self.ev_card
+        card.grid(row=4, column=0, sticky="ew", padx=14, pady=(6, 14))
         card.grid_columnconfigure((0, 1, 2, 3), weight=1)
 
         ctk.CTkLabel(
             card,
-            text="運彩盤口與期望值（EV）精算機（已自動帶入最佳莊家賠率，亦可手動改寫）",
+            text="盤口估值與客觀統計精算機（僅供賽事研究參考，可手動微調參數）",
             font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"),
             text_color=c["accent_yellow"],
             anchor="w",
@@ -647,8 +972,8 @@ class NBAAnalyzerApp(ctk.CTk):
         labels = [
             "主隊讓分盤（主讓負 / 受讓正）",
             "盤口大小分（選填）",
-            "小數賠率（自動抓取莊家賠率）",
-            "評估投注方向",
+            "小數賠率（自動帶入參考賠率）",
+            "統計評估方向",
         ]
         self.calc_field_labels: list[ctk.CTkLabel] = []
         for idx, text in enumerate(labels):
@@ -698,7 +1023,7 @@ class NBAAnalyzerApp(ctk.CTk):
 
         self.seg_bet_side = ctk.CTkSegmentedButton(
             card,
-            values=["自動找價值方", "押主隊盤口", "押客隊盤口"],
+            values=["自動檢視偏差方", "檢視主隊盤口", "檢視客隊盤口"],
             variable=self.bet_side_var,
             font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
             selected_color="#A16207",
@@ -755,10 +1080,10 @@ class NBAAnalyzerApp(ctk.CTk):
         metrics_frame.grid(row=4, column=0, columnspan=4, sticky="ew", padx=16, pady=(2, 8))
         metrics_frame.grid_columnconfigure((0, 1, 2, 3), weight=1)
 
-        self.metric_margin = self._create_metric_box(metrics_frame, 0, "預測分差（主 - 客）")
-        self.metric_edge = self._create_metric_box(metrics_frame, 1, "盤口價值差（Edge）")
-        self.metric_ev = self._create_metric_box(metrics_frame, 2, "模型勝率 / 期望值 EV%")
-        self.metric_kelly = self._create_metric_box(metrics_frame, 3, "1/4 凱利建議注碼")
+        self.metric_margin = self._create_metric_box(metrics_frame, 0, "模型估算分差（主 - 客）")
+        self.metric_edge = self._create_metric_box(metrics_frame, 1, "盤口偏差值（Edge）")
+        self.metric_ev = self._create_metric_box(metrics_frame, 2, "模型統計勝率 / EV%")
+        self.metric_kelly = self._create_metric_box(metrics_frame, 3, "1/4 凱利風險比例（參考）")
 
         # 綜合判定與大小分預測橫幅（支援一鍵複製 ＋ 滑鼠反白選取文字）
         self.banner_frame = ctk.CTkFrame(
@@ -786,7 +1111,7 @@ class NBAAnalyzerApp(ctk.CTk):
 
         self.btn_copy_rec = ctk.CTkButton(
             banner_head,
-            text="📋 複製建議投注文字",
+            text="📋 複製客觀情報摘要",
             font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
             fg_color=c["accent_yellow"],
             hover_color=c["accent_yellow_hover"],
@@ -828,7 +1153,7 @@ class NBAAnalyzerApp(ctk.CTk):
             wrap="word",
         )
         self.txt_copy_summary.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 10))
-        self._set_textbox_selectable_readonly(self.txt_copy_summary, "完成計算後，此處將顯示完整可反白複製的建議投注摘要。")
+        self._set_textbox_selectable_readonly(self.txt_copy_summary, "完成統計計算後，此處將顯示可反白複製的客觀數據情報摘要（僅供賽事研究參考）。")
 
     def _create_metric_box(
         self,
@@ -929,30 +1254,88 @@ class NBAAnalyzerApp(ctk.CTk):
         )
         self.btn_license_badge.grid(row=0, column=3, padx=(4, 12), pady=5)
 
-    def _open_license_info(self) -> None:
+    def _is_pro_unlocked(self) -> bool:
+        return bool(self.license_status and self.license_status.valid)
+
+    def _is_game_unlocked(self, game: dict[str, Any] | None) -> bool:
+        if self._is_pro_unlocked():
+            return True
+        pool = self._all_games or self.games
+        if not game or not pool:
+            return False
+        # 體驗模式保留第 1 場作為免費示範場次
+        return str(game.get("game_id", "")) == str(pool[0].get("game_id", ""))
+
+    def _require_pro_or_prompt(self, feature_name: str, *, allow_demo_game: bool = False) -> bool:
+        if self._is_pro_unlocked():
+            return True
+        if allow_demo_game and self._is_game_unlocked(self.selected_game):
+            return True
+        self._open_license_info(f"「{feature_name}」為完整版專屬功能，請輸入開通碼立即解鎖！")
+        return False
+
+    def _update_license_banner(self) -> None:
+        c = config.COLORS
+        if self._is_pro_unlocked() and self.license_status is not None:
+            badge = self.license_status.summary_badge()
+            self.mode_banner.configure(fg_color="#102116", border_color=c["positive_green"])
+            self.lbl_mode_status.configure(
+                text=f"✓ 已開通完整版（{badge}）— 全場次進階分析與匯出功能已解鎖",
+                text_color=c["positive_green"],
+            )
+            self.btn_mode_unlock.configure(
+                text="授權狀態 / 續約",
+                fg_color=c["button_secondary"],
+                hover_color=c["button_secondary_hover"],
+                text_color=c["text_primary"],
+            )
+            if hasattr(self, "btn_license_badge"):
+                self.btn_license_badge.configure(text=f"✓ {badge}")
+        else:
+            self.mode_banner.configure(fg_color="#1D1A0F", border_color=c["accent_yellow"])
+            self.lbl_mode_status.configure(
+                text="目前為體驗模式（可免費瀏覽賽程列表＋第 1 場完整示範）",
+                text_color=c["accent_yellow"],
+            )
+            self.btn_mode_unlock.configure(
+                text="🔓 立即開通完整版",
+                fg_color=c["accent_yellow"],
+                hover_color=c["accent_yellow_hover"],
+                text_color=c["text_on_yellow"],
+            )
+            if hasattr(self, "btn_license_badge"):
+                self.btn_license_badge.configure(text="體驗模式｜立即開通")
+
+    def _open_license_info(self, prompt_reason: str = "") -> None:
         status = self.license_status or load_saved_license_status(self.db, check_network_time=False)
         LicenseInfoDialog(
             self,
             db=self.db,
             current_status=status,
             on_updated=self._on_license_updated,
+            prompt_reason=prompt_reason,
         )
 
     def _on_license_updated(self, new_status: LicenseStatus) -> None:
         self.license_status = new_status
-        self.btn_license_badge.configure(text=new_status.summary_badge())
-        self._set_status(f"授權已更新：{new_status.reason}", source=None)
+        self._update_license_banner()
+        self._render_games_list()
+        if self.selected_game is not None:
+            self.select_game(self.selected_game)
+        self._set_status(f"✓ 已成功開通完整版：{new_status.reason}", source=None)
 
     def _periodic_license_check(self) -> None:
         if self.license_status is None:
             return
         st = load_saved_license_status(self.db, check_network_time=False)
-        if not st.valid:
-            messagebox.showwarning("授權已到期", f"{st.reason}\n\n請點擊「確定」關閉並重新輸入續約憑證。")
-            self.destroy()
-            return
+        was_valid = self._is_pro_unlocked()
         self.license_status = st
-        self.btn_license_badge.configure(text=st.summary_badge())
+        self._update_license_banner()
+        if was_valid and not st.valid:
+            self._render_games_list()
+            if self.selected_game is not None:
+                self.select_game(self.selected_game)
+            messagebox.showwarning("授權已到期", f"{st.reason}\n\n系統已自動切換為體驗模式，隨時可輸入續約開通碼重新解鎖。")
         self.after(600_000, self._periodic_license_check)
 
     # ------------------------------------------------------------------
@@ -1046,12 +1429,17 @@ class NBAAnalyzerApp(ctk.CTk):
         UserGuideDialog(self)
 
     def _open_history_dialog(self) -> None:
+        if not self._require_pro_or_prompt("歷史紀錄與自動對獎"):
+            return
         HistoryDialog(
             self,
             db=self.db,
             soccer_fetcher=self.soccer_fetcher,
             on_copy_text=self._copy_to_clipboard,
         )
+
+    def _open_backtest_dialog(self) -> None:
+        BacktestDialog(self, db=self.db)
 
     def _copy_to_clipboard(self, text: str) -> None:
         self.clipboard_clear()
@@ -1061,12 +1449,71 @@ class NBAAnalyzerApp(ctk.CTk):
     def _copy_recommendation_text(self) -> None:
         text = self._last_copy_text.strip()
         if not text:
-            self._set_status("尚未產生建議投注結果，請先選擇賽事並完成計算。", source=None)
+            self._set_status("尚未產生情報摘要，請先選擇賽事並完成計算。", source=None)
             return
         self._copy_to_clipboard(text)
         self.btn_copy_rec.configure(text="✓ 已複製到剪貼簿！")
-        self._set_status("✓ 已將下方建議投注完整文字複製到剪貼簿，可直接貼上分享！", source=None)
-        self.after(2000, lambda: self.btn_copy_rec.configure(text="📋 複製建議投注文字"))
+        self._set_status("✓ 已將客觀數據情報摘要複製到剪貼簿，可直接貼上分享！", source=None)
+        self.after(2000, lambda: self.btn_copy_rec.configure(text="📋 複製客觀情報摘要"))
+
+    def _export_single_a4_report(self) -> None:
+        """一鍵匯出目前選中場次的 A4 單頁賽前客觀數據情報表（HTML，支援列印或另存 PDF）。"""
+        if not self._require_pro_or_prompt("匯出單場 A4 情報表", allow_demo_game=True):
+            return
+        if self.selected_game is None:
+            messagebox.showinfo(config.APP_TITLE, "請先從左側清單選擇一場賽事，再匯出單場 A4 情報表。")
+            return
+        g = self.selected_game
+        gid = str(g.get("game_id", ""))
+        raw = g.get("raw") or {}
+        sport = str(g.get("sport") or raw.get("sport") or "nba").lower()
+        detail = self._detail_cache.get(gid)
+        if detail is None and gid.startswith("DEMO_") and sport == "nba":
+            detail = self.fetcher.get_demo_detail(gid)
+        pred_dict = None
+        if self._last_prediction is not None:
+            from dataclasses import asdict
+            pred_dict = asdict(self._last_prediction)
+
+        home_trends = self.db.get_team_recent_trends(str(g.get("home_abbr", "")), sport=sport, limit=10)
+        away_trends = self.db.get_team_recent_trends(str(g.get("away_abbr", "")), sport=sport, limit=10)
+        snapshots = self.db.get_game_odds_snapshots(gid, limit=12)
+
+        html = build_single_game_a4_html(
+            g,
+            detail=detail,
+            prediction=pred_dict,
+            home_trends=home_trends,
+            away_trends=away_trends,
+            snapshots=snapshots,
+        )
+        prefix = f"A4_{g.get('away_abbr', 'AWAY')}_at_{g.get('home_abbr', 'HOME')}"
+        out_path = export_html_to_file(html, filename_prefix=prefix)
+        self._set_status(f"✓ 已匯出單場 A4 情報表：{out_path}（已於瀏覽器開啟，可按列印另存 PDF）", source=None)
+        try:
+            webbrowser.open(out_path.as_uri())
+        except Exception:
+            messagebox.showinfo(config.APP_TITLE, f"已匯出 A4 情報表至：\n{out_path}")
+
+    def _export_daily_a4_report(self) -> None:
+        """一鍵匯出當日全部重點賽事 A4 總覽情報表（HTML，支援列印或另存 PDF）。"""
+        if not self._require_pro_or_prompt("匯出當日全賽程 A4 總覽"):
+            return
+        if not self.games:
+            messagebox.showinfo(config.APP_TITLE, "目前賽程清單為空，請先更新賽程或載入模擬資料。")
+            return
+        league_title = (
+            "NBA 當日重點賽事客觀數據情報總覽"
+            if self.active_league_key == "nba"
+            else "歐洲足球當日賽事客觀數據情報總覽"
+        )
+        html = build_daily_slate_a4_html(self.games, title=league_title)
+        out_path = export_html_to_file(html, filename_prefix=f"A4_Daily_{self.active_league_key}")
+        self._set_status(f"✓ 已匯出當日 A4 總覽情報表：{out_path}（已於瀏覽器開啟，可按列印另存 PDF）", source=None)
+        try:
+            webbrowser.open(out_path.as_uri())
+        except Exception:
+            messagebox.showinfo(config.APP_TITLE, f"已匯出當日 A4 總覽情報表至：\n{out_path}")
 
     def _switch_league(self, league_key: str) -> None:
         if self._is_fetching:
@@ -1086,7 +1533,7 @@ class NBAAnalyzerApp(ctk.CTk):
                     hover_color=c["button_secondary_hover"],
                     text_color=c["text_primary"],
                 )
-        self._apply_sport_ui_labels(is_soccer=(league_key != "nba"))
+        self._apply_sport_ui_labels(is_soccer=(league_key not in ("nba", "tw_all")))
         self.start_fetch_games(date_yyyymmdd=None, use_demo=False, upcoming=False)
 
     def _apply_sport_ui_labels(self, *, is_soccer: bool) -> None:
@@ -1101,8 +1548,8 @@ class NBAAnalyzerApp(ctk.CTk):
             calc_labels = [
                 "主隊亞洲讓球（主讓負 / 受讓正）",
                 "盤口大小球（如 2.5）",
-                "小數賠率（自動抓取莊家賠率）",
-                "評估投注方向",
+                "小數賠率（自動帶入參考賠率）",
+                "統計評估方向",
             ]
             for lbl, txt in zip(self.calc_field_labels, calc_labels):
                 lbl.configure(text=txt)
@@ -1117,8 +1564,8 @@ class NBAAnalyzerApp(ctk.CTk):
             calc_labels = [
                 "主隊讓分盤（主讓負 / 受讓正）",
                 "盤口大小分（選填）",
-                "小數賠率（自動抓取莊家賠率）",
-                "評估投注方向",
+                "小數賠率（自動帶入參考賠率）",
+                "統計評估方向",
             ]
             for lbl, txt in zip(self.calc_field_labels, calc_labels):
                 lbl.configure(text=txt)
@@ -1148,6 +1595,13 @@ class NBAAnalyzerApp(ctk.CTk):
         now_tw = datetime.now(TW_TZ)
         us_east_today = (now_tw - timedelta(hours=12)).strftime("%Y%m%d")
         self.start_fetch_games(date_yyyymmdd=us_east_today, use_demo=False, upcoming=True)
+
+    def _on_toggle_tw_json_source(self) -> None:
+        if self.prefer_tw_json_var.get():
+            self._set_status("已切換為優先讀取台灣運彩過 2 關 JSON（若無檔案或過期將自動降級 ESPN）...", source="loading")
+        else:
+            self._set_status("已手動切換回 ESPN 國際盤即時抓取模式...", source="loading")
+        self.start_fetch_games(date_yyyymmdd=None, use_demo=False, upcoming=False)
 
     def _toggle_auto_refresh(self) -> None:
         if self.auto_refresh_var.get():
@@ -1242,13 +1696,26 @@ class NBAAnalyzerApp(ctk.CTk):
         upcoming: bool,
     ) -> None:
         try:
-            if league_key == "nba":
-                result = self.fetcher.fetch_games(date_yyyymmdd=date_yyyymmdd, use_demo=use_demo)
+            prefer_tw = bool(self.prefer_tw_json_var.get())
+            if league_key == "tw_all":
+                if use_demo:
+                    result = self.fetcher.fetch_games(date_yyyymmdd=None, use_demo=True, prefer_tw_json=False)
+                elif prefer_tw:
+                    result = self.fetcher.fetch_tw_all_games(sport="all", parlay_filter="all")
+                else:
+                    result = self.fetcher.fetch_games(date_yyyymmdd=date_yyyymmdd, use_demo=False, prefer_tw_json=False)
+            elif league_key == "nba":
+                result = self.fetcher.fetch_games(
+                    date_yyyymmdd=date_yyyymmdd,
+                    use_demo=use_demo,
+                    prefer_tw_json=prefer_tw,
+                )
             else:
                 result = self.soccer_fetcher.fetch_games(
                     league=league_key,
                     upcoming=upcoming,
                     use_demo=use_demo,
+                    prefer_tw_json=prefer_tw,
                 )
         except Exception as exc:
             logger.exception("背景抓取發生未預期錯誤: %s", exc)
@@ -1281,19 +1748,87 @@ class NBAAnalyzerApp(ctk.CTk):
         for btn in (self.btn_refresh_today, self.btn_refresh_tomorrow, self.btn_demo_mode, *self._league_buttons.values()):
             btn.configure(state=state)
 
-    def _apply_fetch_result(self, result: FetchResult) -> None:
-        prev_selected_id = str(self.selected_game.get("game_id", "")) if self.selected_game else ""
-        self.games = result.games
-        self._set_status(result.message, source=result.source)
-        self._render_games_list()
+    def _on_parlay_filter_changed(self, value: str) -> None:
+        mp = {"全部": "all", "僅看單場": "single", "須過2關": "parlay2"}
+        self.active_parlay_filter = mp.get(value, "all")
+        self._apply_client_filters()
 
+    def _on_sport_filter_clicked(self, sport_key: str) -> None:
+        self.active_sport_filter = sport_key
+        self._rebuild_sport_filter_bar()
+        self._apply_client_filters()
+
+    def _rebuild_sport_filter_bar(self) -> None:
+        c = config.COLORS
+        for child in self.sport_filter_frame.winfo_children():
+            child.destroy()
+        self._sport_filter_buttons.clear()
+
+        # 依目前載入的賽事動態統計實際運動種類
+        counts: dict[str, int] = {}
+        for g in self._all_games:
+            raw = g.get("raw") or {}
+            canon = str(raw.get("canonical_sport") or g.get("sport") or "nba").lower()
+            if canon == "nba":
+                canon = "basketball"
+            counts[canon] = counts.get(canon, 0) + 1
+
+        if len(counts) <= 1:
+            return
+
+        items: list[tuple[str, str]] = [("all", f"全部({len(self._all_games)})")]
+        for sk, cnt in counts.items():
+            items.append((sk, f"{config.translate_sport_name(sk)}({cnt})"))
+
+        for sk, label in items[:6]:
+            is_act = sk == self.active_sport_filter
+            btn = ctk.CTkButton(
+                self.sport_filter_frame,
+                text=label,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+                height=22,
+                width=48,
+                corner_radius=5,
+                fg_color=c["accent_yellow"] if is_act else c["bg_input"],
+                hover_color=c["accent_yellow_hover"] if is_act else c["button_secondary_hover"],
+                text_color=c["text_on_yellow"] if is_act else c["text_secondary"],
+                command=lambda k=sk: self._on_sport_filter_clicked(k),
+            )
+            btn.pack(side="left", padx=(0, 3), pady=2)
+            self._sport_filter_buttons[sk] = btn
+
+    def _apply_client_filters(self) -> None:
+        prev_selected_id = str(self.selected_game.get("game_id", "")) if self.selected_game else ""
+        filtered: list[dict[str, Any]] = []
+        for g in self._all_games:
+            raw = g.get("raw") or {}
+            canon = str(raw.get("canonical_sport") or g.get("sport") or "nba").lower()
+            if canon == "nba":
+                canon = "basketball"
+            if self.active_sport_filter != "all" and canon != self.active_sport_filter:
+                continue
+            is_single = bool(raw.get("is_single", False))
+            if self.active_parlay_filter == "single" and not is_single:
+                continue
+            if self.active_parlay_filter == "parlay2" and is_single:
+                continue
+            filtered.append(g)
+
+        self.games = filtered
+        self._render_games_list()
         if self.games:
-            # 若原先選中的場次仍在新清單內，自動保持選中並刷新即時分數！
             match = next((g for g in self.games if str(g.get("game_id", "")) == prev_selected_id), None)
             self.select_game(match or self.games[0])
         else:
             self.selected_game = None
             self._clear_matchup_view()
+
+    def _apply_fetch_result(self, result: FetchResult) -> None:
+        self._all_games = list(result.games)
+        self.active_sport_filter = "all"
+        self._set_status(result.message, source=result.source)
+        self._rebuild_sport_filter_bar()
+        self._apply_client_filters()
 
     # 單場進階攻防數據背景抓取
     def _fetch_detail_async(self, game: dict[str, Any]) -> None:
@@ -1308,7 +1843,13 @@ class NBAAnalyzerApp(ctk.CTk):
             if sport == "soccer":
                 detail = self.soccer_fetcher.fetch_game_detail(game_id, slug)
             else:
-                detail = self.fetcher.fetch_game_detail(game_id)
+                detail = self.fetcher.fetch_game_detail(
+                    game_id,
+                    home_team_id=str(raw.get("home_team_id") or ""),
+                    away_team_id=str(raw.get("away_team_id") or ""),
+                    home_abbr=str(game.get("home_abbr") or ""),
+                    away_abbr=str(game.get("away_abbr") or ""),
+                )
             self._detail_queue.put((game_id, detail))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -1372,33 +1913,102 @@ class NBAAnalyzerApp(ctk.CTk):
                 else:
                     line1 = f"{away_short} @ {home_short}   [{odds_hint}]"
 
-            # 第二行：時間 + 疲勞警示 + 自動 EV 速覽
+            # 第二行：時間 + 主客場戰績對比
             time_short = str(game.get("start_time_tw", "")).replace(" (台灣時間)", "")
-            ev_preview = self._quick_ev_badge(game)
-            tags: list[str] = []
-            if game.get("away_b2b"):
-                tags.append(f"{away_short}B2B")
-            if game.get("home_b2b"):
-                tags.append(f"{home_short}B2B")
-            if ev_preview:
-                tags.append(ev_preview)
-            line2 = f"{time_short}" + (f" ｜ {' / '.join(tags)}" if tags else "")
+            if is_soccer:
+                sub_line = f"{time_short} ｜ 積分 {game.get('home_home_record') or '-'} vs {game.get('away_away_record') or '-'}"
+            else:
+                sub_line = f"{time_short} ｜ 客{game.get('away_away_record') or '-'} vs 主{game.get('home_home_record') or '-'}"
 
-            btn = ctk.CTkButton(
+            card = ctk.CTkFrame(
                 self.games_scroll,
-                text=f"{line1}\n{line2}",
-                font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
                 fg_color=c["bg_card"],
-                hover_color=c["button_secondary_hover"],
-                text_color=c["text_primary"],
+                corner_radius=8,
                 border_width=1,
                 border_color=c["live_red"] if state == "in" else c["border"],
-                anchor="w",
-                height=56,
-                command=lambda g=game: self.select_game(g),
+                cursor="hand2",
             )
-            btn.grid(row=idx, column=0, sticky="ew", padx=4, pady=4)
-            self._game_buttons[gid] = btn
+            card.grid(row=idx, column=0, sticky="ew", padx=4, pady=4)
+            card.grid_columnconfigure(0, weight=1)
+
+            lbl1 = ctk.CTkLabel(
+                card,
+                text=line1,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+                text_color=c["text_primary"],
+                anchor="w",
+            )
+            lbl1.grid(row=0, column=0, sticky="ew", padx=9, pady=(6, 1))
+
+            lbl2 = ctk.CTkLabel(
+                card,
+                text=sub_line,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=10),
+                text_color=c["text_muted"],
+                anchor="w",
+            )
+            lbl2.grid(row=1, column=0, sticky="ew", padx=9, pady=(0, 3))
+
+            # 第三行：高對比黃／黑／白客觀狀態徽章（B2B / 7天場數 / 休息天數 / 偏差速覽）
+            pill_row = ctk.CTkFrame(card, fg_color="transparent")
+            pill_row.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 6))
+
+            pills: list[tuple[str, str, str]] = []
+            if raw.get("is_tw_lottery") or raw.get("tw_lottery_code"):
+                is_single = bool(raw.get("is_single", False))
+                tw_code = str(raw.get("tw_lottery_code") or "").strip()
+                min_legs = int(raw.get("parlay_min_legs") or (1 if is_single else 2))
+                if is_single:
+                    pills.append(("★ 單場", c["positive_green"], "#121212"))
+                else:
+                    pills.append((f"過{min_legs}關", c["accent_yellow"], "#121212"))
+                if tw_code:
+                    pills.append((f"編號 {tw_code}", "#121212", c["accent_yellow"]))
+                lg_short = str(game.get("league_name") or raw.get("sport_zh") or "")
+                if lg_short and lg_short != "NBA":
+                    pills.append((lg_short, "#2E2E2E", c["text_primary"]))
+            if not self._is_pro_unlocked():
+                if self._is_game_unlocked(game):
+                    pills.append(("🔓 免費示範場", "#FFFFFF", "#121212"))
+                else:
+                    pills.append(("🔒 完整版解鎖", "#2E2E2E", c["accent_yellow"]))
+            if game.get("away_b2b"):
+                pills.append((f"{away_short} B2B", c["accent_yellow"], "#121212"))
+            if game.get("home_b2b"):
+                pills.append((f"{home_short} B2B", c["accent_yellow"], "#121212"))
+            a_7d = raw.get("away_games_7d")
+            h_7d = raw.get("home_games_7d")
+            if isinstance(a_7d, int) and a_7d >= 4:
+                pills.append((f"{away_short}7天{a_7d}戰", "#FFFFFF", "#121212"))
+            if isinstance(h_7d, int) and h_7d >= 4:
+                pills.append((f"{home_short}7天{h_7d}戰", "#FFFFFF", "#121212"))
+            a_r = raw.get("away_rest_days")
+            h_r = raw.get("home_rest_days")
+            if not is_soccer and a_r is not None and h_r is not None:
+                pills.append((f"休 {a_r}/{h_r}天", "#121212", "#FFFFFF"))
+            if game.get("ref_over_under") is not None:
+                pills.append((f"總 {game['ref_over_under']:g}", "#2E2E2E", c["text_secondary"]))
+
+            if not pills:
+                pills.append(("客觀情報", "#2E2E2E", c["text_secondary"]))
+
+            for p_text, p_bg, p_fg in pills[:4]:
+                pl = ctk.CTkLabel(
+                    pill_row,
+                    text=f" {p_text} ",
+                    font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+                    fg_color=p_bg,
+                    text_color=p_fg,
+                    corner_radius=4,
+                    height=18,
+                )
+                pl.pack(side="left", padx=(0, 4))
+                pl.bind("<Button-1>", lambda _e, g=game: self.select_game(g))
+
+            for widget in (card, lbl1, lbl2, pill_row):
+                widget.bind("<Button-1>", lambda _e, g=game: self.select_game(g))
+
+            self._game_buttons[gid] = card
 
     @staticmethod
     def _quick_ev_badge(game: dict[str, Any]) -> str:
@@ -1498,6 +2108,17 @@ class NBAAnalyzerApp(ctk.CTk):
         for child in self.badges_frame.winfo_children():
             child.destroy()
 
+        if raw.get("is_tw_lottery") or raw.get("tw_lottery_code"):
+            is_single = bool(raw.get("is_single", False))
+            tw_code = str(raw.get("tw_lottery_code") or "").strip()
+            min_legs = int(raw.get("parlay_min_legs") or (1 if is_single else 2))
+            if is_single:
+                self._add_badge(f"★ 台灣運彩【單場】" + (f" 編號 {tw_code}" if tw_code else ""), c["positive_green"], "#121212")
+            else:
+                self._add_badge(f"台灣運彩【過{min_legs}關】" + (f" 編號 {tw_code}" if tw_code else ""), c["accent_yellow"], c["text_on_yellow"])
+            lg_lbl = str(game.get("league_name") or raw.get("sport_zh") or "")
+            if lg_lbl:
+                self._add_badge(f"分類：{lg_lbl}", c["button_secondary"], c["text_primary"])
         if game.get("home_b2b"):
             self._add_badge(f"主隊 {home_short} B2B ({config.B2B_PENALTY_HOME:+.1f})", c["negative_red"], "#FFFFFF")
         if game.get("away_b2b"):
@@ -1511,7 +2132,11 @@ class NBAAnalyzerApp(ctk.CTk):
         h_rest = raw.get("home_rest_days")
         a_rest = raw.get("away_rest_days")
         if h_rest is not None and a_rest is not None:
-            self._add_badge(f"休兵天數：主 {h_rest} 天 / 客 {a_rest} 天", c["button_secondary"], c["text_primary"])
+            self._add_badge(f"休兵天數：客 {a_rest} 天 / 主 {h_rest} 天", c["button_secondary"], c["text_primary"])
+        h_7d = raw.get("home_games_7d")
+        a_7d = raw.get("away_games_7d")
+        if h_7d is not None and a_7d is not None:
+            self._add_badge(f"近7天賽程：客 {a_7d} 場 / 主 {h_7d} 場", "#121212", c["accent_yellow"])
         open_sp = raw.get("open_spread")
         cur_sp = game.get("ref_spread")
         if open_sp is not None and cur_sp is not None and open_sp != cur_sp:
@@ -1582,24 +2207,57 @@ class NBAAnalyzerApp(ctk.CTk):
         for lbl, val in zip(self.home_stat_labels, home_vals):
             lbl.configure(text=val)
 
-        # 4. 進階攻防數據（若已快取直接顯示，否則背景抓取）
+        # 4. 依授權狀態決定是否解鎖詳細進階情報與精算機（體驗模式開放第 1 場免費示範）
+        is_unlocked = self._is_game_unlocked(game)
+        if not is_unlocked:
+            self.intel_card.grid_remove()
+            self.bookmakers_card.grid_remove()
+            self.ev_card.grid_remove()
+            self.locked_detail_card.grid()
+            self.lbl_advanced_stats.configure(
+                text="🔒 進階四要素（eFG%/TOV%/ORB%/FTr）、勝率與 EV% 計算為完整版專屬（點擊下方按鈕輸入開通碼解鎖）。"
+            )
+            injuries = game.get("injuries") or []
+            self.lbl_inj_header.configure(
+                text=f"傷病情報摘要（共 {len(injuries)} 筆 ｜ 傷兵影響權重需開通完整版檢視）"
+            )
+            self._set_textbox_readonly(
+                self.txt_injuries,
+                "🔒 此場詳細傷兵名單與影響權重為完整版專屬功能，請點擊下方「輸入開通碼立即解鎖完整版」。",
+            )
+            return
+
+        self.locked_detail_card.grid_remove()
+        self.intel_card.grid()
+        self.bookmakers_card.grid()
+        self.ev_card.grid()
+
+        # 進階攻防數據與數據情報對比面板（若已快取直接顯示，否則背景抓取）
+        self._render_trends_and_snapshots(game)
+        self._render_tw_news_summary(game)
         if selected_id in self._detail_cache:
             self._render_advanced_detail(game, self._detail_cache[selected_id])
+        elif selected_id.startswith("TW_"):
+            self._render_intel_comparison(game, {})
+            self.lbl_advanced_stats.configure(
+                text="資料來源：本機台灣運彩過關情報 JSON（已直接套用台灣運彩真實賠率與對戰影響因子）。"
+            )
         elif selected_id.startswith("DEMO_"):
             if is_soccer:
                 self.lbl_advanced_stats.configure(
                     text="進階足球數據（模擬）：控球率 56% vs 44% ｜ 射門 15 vs 10 ｜ 射正 6 vs 4 ｜ 角球 7 vs 4 ｜ 犯規 9 vs 11"
                 )
+                self._render_intel_comparison(game, {})
             else:
-                self.lbl_advanced_stats.configure(
-                    text="進階攻防（模擬）：投籃命中率 48.5% vs 46.2% ｜ 三分 37.8% vs 35.1% ｜ 場均籃板 45.2 vs 43.1 ｜ 助攻 28.4 vs 25.8"
-                )
+                demo_detail = self.fetcher.get_demo_detail(selected_id)
+                self._render_advanced_detail(game, demo_detail)
         else:
+            self._render_intel_comparison(game, {})
             self.lbl_advanced_stats.configure(
                 text=(
                     "正在背景載入足球進階數據（控球率 / 射門 / 射正 / 角球 / 黃紅牌）..."
                     if is_soccer
-                    else "正在背景載入雙方進階攻防數據（FG% / 3P% / 籃板 / 助攻 / 失誤 / BPI 勝率）..."
+                    else "正在背景載入兩隊賽季四要素（eFG%/TOV%/ORB%/FTr）、近 5/10 場得失分與 BPI..."
                 )
             )
             self._fetch_detail_async(game)
@@ -1675,7 +2333,9 @@ class NBAAnalyzerApp(ctk.CTk):
         if parts:
             self.lbl_advanced_stats.configure(text="進階攻防：" + " ｜ ".join(parts))
         else:
-            self.lbl_advanced_stats.configure(text="進階攻防數據：暫無此場詳細統計。")
+            self.lbl_advanced_stats.configure(text="進階攻防數據：已整合於下方「數據情報對比面板」（部分未開賽單場統計待開打後更新）。")
+
+        self._render_intel_comparison(game, detail)
 
         # 若該場原先沒有莊家賠率，但 summary.pickcenter 有補充，則自動補入並重算
         summary_books = detail.get("summary_bookmakers") or []
@@ -1687,6 +2347,129 @@ class NBAAnalyzerApp(ctk.CTk):
             if game.get("ref_over_under") is None and first.get("over_under") is not None:
                 game["ref_over_under"] = first["over_under"]
             self._refresh_bookmakers_and_auto_calc(apply_best_book=True)
+
+    def _render_intel_comparison(self, game: dict[str, Any], detail: dict[str, Any]) -> None:
+        """更新「數據情報對比面板（球隊 vs 球隊）」之整季、近 5/10 場與四要素指標。"""
+        raw = game.get("raw") or {}
+        away_s = str(raw.get("away_short") or game.get("away_team") or "客隊")
+        home_s = str(raw.get("home_short") or game.get("home_team") or "主隊")
+        self.lbl_intel_col_away.configure(text=f"客隊：{away_s}")
+        self.lbl_intel_col_home.configure(text=f"主隊：{home_s}")
+
+        intel = detail.get("intel") or {}
+        a_in = intel.get("away") or {}
+        h_in = intel.get("home") or {}
+
+        def _f(v: Any, suffix: str = "", signed: bool = False, fb: str = "待串接") -> str:
+            if isinstance(v, (int, float)):
+                return (f"{v:+.1f}" if signed else f"{v:.1f}") + suffix
+            return fb
+
+        a_drtg = round((raw["away_opp_ppg"] / a_in["pace_est"]) * 100.0, 1) if (raw.get("away_opp_ppg") and a_in.get("pace_est")) else None
+        h_drtg = round((raw["home_opp_ppg"] / h_in["pace_est"]) * 100.0, 1) if (raw.get("home_opp_ppg") and h_in.get("pace_est")) else None
+
+        rows_data = {
+            "season_ppg": (
+                f"{_f(raw.get('away_ppg'))} / {_f(raw.get('away_opp_ppg'))}",
+                f"{_f(raw.get('home_ppg'))} / {_f(raw.get('home_opp_ppg'))}",
+            ),
+            "l5_ppg": (
+                f"{_f(a_in.get('l5_ppg'))} / {_f(a_in.get('l5_opp_ppg'))}（總 {_f(a_in.get('l5_total'))}）",
+                f"{_f(h_in.get('l5_ppg'))} / {_f(h_in.get('l5_opp_ppg'))}（總 {_f(h_in.get('l5_total'))}）",
+            ),
+            "l10_ppg": (
+                f"{_f(a_in.get('l10_ppg'))} / {_f(a_in.get('l10_opp_ppg'))}（總 {_f(a_in.get('l10_total'))}）",
+                f"{_f(h_in.get('l10_ppg'))} / {_f(h_in.get('l10_opp_ppg'))}（總 {_f(h_in.get('l10_total'))}）",
+            ),
+            "pace_rtg": (
+                f"Pace {_f(a_in.get('pace_est'))} ｜ {_f(a_in.get('ortg_est'))} / {_f(a_drtg)}",
+                f"Pace {_f(h_in.get('pace_est'))} ｜ {_f(h_in.get('ortg_est'))} / {_f(h_drtg)}",
+            ),
+            "four_efg_tov": (
+                f"{_f(a_in.get('efg_pct'), '%')} / {_f(a_in.get('tov_pct'), '%')}",
+                f"{_f(h_in.get('efg_pct'), '%')} / {_f(h_in.get('tov_pct'), '%')}",
+            ),
+            "four_orb_ftr": (
+                f"{_f(a_in.get('orb_pct'), '%')} / {_f(a_in.get('ftr'), '%')}",
+                f"{_f(h_in.get('orb_pct'), '%')} / {_f(h_in.get('ftr'), '%')}",
+            ),
+            "shoot_splits": (
+                f"{_f(a_in.get('fg_pct'), '%')} / {_f(a_in.get('three_pct'), '%')} / {_f(a_in.get('ft_pct'), '%')}",
+                f"{_f(h_in.get('fg_pct'), '%')} / {_f(h_in.get('three_pct'), '%')} / {_f(h_in.get('ft_pct'), '%')}",
+            ),
+        }
+        for key, (a_txt, h_txt) in rows_data.items():
+            if key in self._intel_rows:
+                a_lbl, h_lbl = self._intel_rows[key]
+                a_lbl.configure(text=a_txt)
+                h_lbl.configure(text=h_txt)
+
+    def _render_tw_news_summary(self, game: dict[str, Any]) -> None:
+        """於已解鎖場次顯示台灣運彩過關提醒、外部情報摘要（news_summary）與補充指標（key_metrics）。"""
+        raw = game.get("raw") or {}
+        is_tw = bool(raw.get("is_tw_lottery") or raw.get("tw_lottery_code"))
+        news = str(raw.get("news_summary") or "").strip()
+        km = raw.get("key_metrics") if isinstance(raw.get("key_metrics"), dict) else {}
+        if not is_tw and not news and not km:
+            self.news_summary_box.grid_remove()
+            return
+
+        lines: list[str] = []
+        if is_tw:
+            code = str(raw.get("tw_lottery_code") or "").strip()
+            is_single = bool(raw.get("is_single", False))
+            legs = int(raw.get("parlay_min_legs") or (1 if is_single else 2))
+            code_part = f"（運彩編號 {code}）" if code else ""
+            if is_single:
+                lines.append(f"★ 本場為台灣運彩【單場】標的{code_part}，可獨立評估分析。")
+            else:
+                lines.append(f"★ 本場為台灣運彩【過 {legs} 關】標的{code_part}，需搭配另一場高可信度標的組成 {legs} 串 1。")
+        if news:
+            lines.append(f"【外部情報摘要】{news}")
+        if km:
+            km_txt = " ｜ ".join(f"{k}：{v}" for k, v in km.items() if v not in (None, ""))
+            if km_txt:
+                lines.append(f"【補充情報指標】{km_txt}")
+
+        self.lbl_news_summary.configure(text="\n".join(lines))
+        self.news_summary_box.grid()
+
+    def _render_trends_and_snapshots(self, game: dict[str, Any]) -> None:
+        """顯示兩隊於本機 SQLite 累積的近期得失分分布、歷史過盤／大小分趨勢與盤口快照。"""
+        raw = game.get("raw") or {}
+        sport = str(game.get("sport") or raw.get("sport") or "nba").lower()
+        away_s = str(raw.get("away_short") or game.get("away_abbr") or "客隊")
+        home_s = str(raw.get("home_short") or game.get("home_abbr") or "主隊")
+        gid = str(game.get("game_id", ""))
+
+        a_tr = self.db.get_team_recent_trends(str(game.get("away_abbr", "")), sport=sport, limit=10)
+        h_tr = self.db.get_team_recent_trends(str(game.get("home_abbr", "")), sport=sport, limit=10)
+        snaps = self.db.get_game_odds_snapshots(gid, limit=6)
+
+        def _fmt_tr(tr: dict[str, Any], name: str) -> str:
+            if not tr.get("sample_size"):
+                return f"• {name}：本機尚無完賽歷史快照（每日更新賽程後將自動累計得失分與大小分趨勢）"
+            n = tr["sample_size"]
+            ats = f"{tr['ats_wins']}過-{tr['ats_losses']}未" + (f"-{tr['ats_pushes']}走" if tr["ats_pushes"] else "")
+            ou = f"{tr['ou_overs']}大-{tr['ou_unders']}小" + (f"-{tr['ou_pushes']}走" if tr["ou_pushes"] else "")
+            return (
+                f"• {name}（近 {n} 場）：場均得 {tr['avg_pts_for']} / 失 {tr['avg_pts_against']} / 總分 {tr['avg_total']}"
+                f" ｜ 歷史讓分過盤 {ats} ｜ 大小分 {ou}"
+            )
+
+        lines = [_fmt_tr(a_tr, f"客隊 {away_s}"), _fmt_tr(h_tr, f"主隊 {home_s}")]
+        if snaps:
+            snap_str = " → ".join(
+                f"{str(s.get('captured_at', ''))[5:16]} (讓{s['home_spread']:+.1f}/總{s['over_under']:.1f})"
+                if (s.get("home_spread") is not None and s.get("over_under") is not None)
+                else f"{str(s.get('captured_at', ''))[5:16]} (讓{s.get('home_spread')})"
+                for s in snaps[-4:]
+            )
+            lines.append(f"• 本場盤口快照軌跡（共 {len(snaps)} 筆）：{snap_str}")
+        else:
+            lines.append("• 本場盤口快照：將於每次即時更新時自動記錄至本機 SQLite。")
+
+        self.lbl_trends_summary.configure(text="\n".join(lines))
 
     # ------------------------------------------------------------------
     # 多莊家即時盤口比價與自動 EV 試算
@@ -1723,7 +2506,14 @@ class NBAAnalyzerApp(ctk.CTk):
         except ValueError:
             home_inj, away_inj = 0.0, 0.0
 
-        side_map = {"自動找價值方": "auto", "押主隊盤口": "home", "押客隊盤口": "away"}
+        side_map = {
+            "自動檢視偏差方": "auto",
+            "檢視主隊盤口": "home",
+            "檢視客隊盤口": "away",
+            "自動找價值方": "auto",
+            "押主隊盤口": "home",
+            "押客隊盤口": "away",
+        }
         bet_side = side_map.get(self.bet_side_var.get(), "auto")
 
         evals = evaluate_bookmakers(
@@ -1763,7 +2553,7 @@ class NBAAnalyzerApp(ctk.CTk):
         col_weights = [2, 1, 2, 2, 1, 1, 1]
         for idx, w in enumerate(col_weights):
             hdr.grid_columnconfigure(idx, weight=w)
-        for idx, text in enumerate(["博彩公司", "主隊讓分", "主/客讓分賠率", "建議方向", "Edge", "期望值 EV%", "操作"]):
+        for idx, text in enumerate(["盤口來源", "主隊讓分", "主/客讓分賠率", "模型偏差方向", "盤口偏差", "統計 EV%", "操作"]):
             ctk.CTkLabel(
                 hdr,
                 text=text,
@@ -1860,7 +2650,14 @@ class NBAAnalyzerApp(ctk.CTk):
             if odds_val <= 1.0:
                 raise ValueError("小數賠率必須大於 1.00（例如 1.90）")
 
-            side_map = {"自動找價值方": "auto", "押主隊盤口": "home", "押客隊盤口": "away"}
+            side_map = {
+                "自動檢視偏差方": "auto",
+                "檢視主隊盤口": "home",
+                "檢視客隊盤口": "away",
+                "自動找價值方": "auto",
+                "押主隊盤口": "home",
+                "押客隊盤口": "away",
+            }
             bet_side = side_map.get(self.bet_side_var.get(), "auto")
 
             bm = self._active_bookmaker_raw or {}
@@ -1995,16 +2792,16 @@ class NBAAnalyzerApp(ctk.CTk):
         push_txt = f"/走{res.push_probability*100:.0f}%" if res.push_probability > 0.005 else ""
         ev_sub.configure(text=f"勝率 {res.win_probability * 100:.1f}%{push_txt} ｜ 賠率 {res.decimal_odds:.2f} ({res.odds_source})")
 
-        # 4. 1/4 凱利注碼
+        # 4. 1/4 凱利風險比例（客觀統計參考）
         kelly_val, kelly_sub = self.metric_kelly
         if res.kelly_fraction_pct > 0:
             kelly_val.configure(text=f"{res.kelly_fraction_pct:.2f}%", text_color=c["accent_yellow"])
-            kelly_sub.configure(text="建議資金比例（1/4 保守凱利）")
+            kelly_sub.configure(text="1/4 凱利風險模型比例（僅供研究）")
         else:
             kelly_val.configure(text="0.00%", text_color=c["negative_red"])
-            kelly_sub.configure(text="EV ≤ 0，建議觀望不下注")
+            kelly_sub.configure(text="EV ≤ 0，模型無正向統計偏差")
 
-        # 綜合結論橫幅
+        # 綜合統計指標橫幅
         if res.signal_level == "positive":
             banner_border, rec_color = c["positive_green"], c["positive_green"]
         elif res.signal_level == "warning":
@@ -2013,9 +2810,9 @@ class NBAAnalyzerApp(ctk.CTk):
             banner_border, rec_color = c["negative_red"], c["negative_red"]
 
         self.banner_frame.configure(border_color=banner_border)
-        kind_lbl = "亞洲讓球結論" if is_soccer else "讓分盤結論"
+        kind_lbl = "亞洲讓球統計指標" if is_soccer else "讓分盤客觀統計指標"
         self.lbl_recommendation.configure(
-            text=f"{kind_lbl}：{res.recommendation}  →  {res.evaluated_side_label}（採用 {res.odds_source} 賠率 {res.decimal_odds:.2f}）",
+            text=f"{kind_lbl}：{res.recommendation}  →  {res.evaluated_side_label}（參考 {res.odds_source} 賠率 {res.decimal_odds:.2f}）",
             text_color=rec_color,
         )
 
@@ -2052,8 +2849,10 @@ class NBAAnalyzerApp(ctk.CTk):
             )
         else:
             alt_note = f"+海拔{res.altitude_adj:+.1f}" if res.altitude_adj else ""
+            conf_line = f"{res.confidence_summary}\n" if res.confidence_summary else ""
             self.lbl_breakdown.configure(
                 text=(
+                    f"{conf_line}"
                     f"全因子拆解（{res.strength_method}）："
                     f"實力(主{res.home_strength:+.1f}/客{res.away_strength:+.1f}) ｜ "
                     f"主客分化{res.split_adj:+.2f} ｜ 連勝動能{res.momentum_adj:+.2f} ｜ "
@@ -2097,6 +2896,10 @@ class NBAAnalyzerApp(ctk.CTk):
             child.destroy()
         for lbl in self.away_stat_labels + self.home_stat_labels:
             lbl.configure(text="--")
+        for a_lbl, h_lbl in self._intel_rows.values():
+            a_lbl.configure(text="--")
+            h_lbl.configure(text="--")
+        self.lbl_trends_summary.configure(text="尚無賽事資料。")
         self._set_textbox_readonly(self.txt_injuries, "無資料。")
         self._reset_result_cards("請點擊左側「更新今日即時比分」、「明日盤口賽程」或「模擬模式 (Demo)」。")
 
@@ -2110,6 +2913,7 @@ class NBAAnalyzerApp(ctk.CTk):
             return
 
         badge_styles = {
+            "tw_parlay_json": (" 台灣運彩 JSON ", c["accent_yellow"], "#121212"),
             "espn_live": (" ESPN 即時 ", c["positive_green"], "#121212"),
             "sqlite_cache": (" SQLite 快取 ", c["warning_amber"], "#121212"),
             "demo": (" 模擬模式 ", c["accent_yellow"], "#121212"),

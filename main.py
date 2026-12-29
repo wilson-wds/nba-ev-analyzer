@@ -54,14 +54,9 @@ def main() -> None:
 
     db = DatabaseManager()
 
-    # 一機一碼授權閘門：未授權或到期時先進入啟用視窗，通過驗章才開啟主程式
+    # 啟動時讀取本機授權狀態，但不再阻擋進入主介面：
+    # 未開通者直接進入「體驗模式」（可免費瀏覽賽事列表＋1場示範，點擊詳細資料再彈出開通視窗）
     lic_status = load_saved_license_status(db, check_network_time=True)
-    if not lic_status.valid:
-        gate = LicenseActivationWindow(db=db, initial_status=lic_status)
-        gate.mainloop()
-        if gate.activated_status is None or not gate.activated_status.valid:
-            return
-        lic_status = gate.activated_status
 
     fetcher = NBAFetcher(db=db)
     app = NBAAnalyzerApp(

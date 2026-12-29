@@ -64,7 +64,7 @@
     .icon-btn.active { border-color: var(--yellow); color: var(--yellow); }
 
     .tabs {
-      display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px;
       max-width: 720px; margin: 8px auto 0;
     }
     .tab-btn {
@@ -402,8 +402,9 @@
     <div class="tabs">
       <button class="tab-btn active" data-mode="today" onclick="switchMode('today')">今日即時</button>
       <button class="tab-btn" data-mode="tomorrow" onclick="switchMode('tomorrow')">明日/近期</button>
-      <button class="tab-btn" data-mode="demo" onclick="switchMode('demo')">模擬模式</button>
-      <button class="tab-btn" data-mode="history" onclick="switchMode('history')">📊 歷史紀錄</button>
+      <button class="tab-btn" data-mode="demo" onclick="switchMode('demo')">模擬</button>
+      <button class="tab-btn" data-mode="history" onclick="switchMode('history')">📊 歷史</button>
+      <button class="tab-btn" data-mode="backtest" onclick="switchMode('backtest')">📈 回測</button>
     </div>
   </header>
 
@@ -656,6 +657,106 @@
       <div id="historyList"></div>
     </section>
 
+    <!-- 策略回測・ROI 與資金曲線視圖（第 26 號工作單） -->
+    <section id="backtestView" class="history-view">
+      <div class="card">
+        <div class="card-title">
+          <span>📈 NBA 策略回測・ROI 與資金曲線</span>
+          <button id="btnBtSync" class="mini-btn" onclick="syncAndRunBacktestClient()">🔄 同步賽果賠率</button>
+        </div>
+        <div id="btStatusMsg" style="font-size:11px;color:var(--text-sec);margin-bottom:8px;">
+          抓取 ESPN 歷史完賽比分與真實收盤讓分賠率（已還原賽前戰績防未來洩漏），一次檢核勝率、EV、ROI、最大回撤與資金曲線。
+        </div>
+        <div class="seg-group" style="margin:0 0 8px;">
+          <button class="seg-btn active" data-btsrc="espn7" onclick="setBtSource('espn7')">ESPN 近7天</button>
+          <button class="seg-btn" data-btsrc="espn14" onclick="setBtSource('espn14')">ESPN 近14天</button>
+          <button class="seg-btn" data-btsrc="logs" onclick="setBtSource('logs')">本機歷史紀錄</button>
+        </div>
+        <div class="form-grid" style="margin-bottom:8px;">
+          <div class="field">
+            <label>最小 EV% 門檻</label>
+            <input id="btMinEv" type="number" step="0.5" value="0.0" inputmode="decimal" />
+          </div>
+          <div class="field">
+            <label>最小 Edge（分）</label>
+            <input id="btMinEdge" type="number" step="0.5" value="0.0" inputmode="decimal" />
+          </div>
+          <div class="field">
+            <label>起始本金（$）</label>
+            <input id="btBankroll" type="number" step="1000" value="10000" inputmode="numeric" />
+          </div>
+          <div class="field">
+            <label>注碼模式</label>
+            <div class="seg-group" style="grid-template-columns:1fr 1fr;margin:0;">
+              <button class="seg-btn active" data-btstake="flat" onclick="setBtStakeMode('flat')">均注$200</button>
+              <button class="seg-btn" data-btstake="kelly" onclick="setBtStakeMode('kelly')">1/4凱利</button>
+            </div>
+          </div>
+        </div>
+        <button class="cta-btn" onclick="runBacktestClient()">▶ 執行回測計算</button>
+      </div>
+
+      <div class="kpi-grid" style="grid-template-columns:1fr 1fr 1fr;">
+        <div class="metric-box">
+          <div class="m-label">進場 / 掃描</div>
+          <div id="btKpiBets" class="m-val" style="color:var(--yellow);font-size:17px;">--</div>
+          <div id="btKpiBetsSub" class="m-sub">--</div>
+        </div>
+        <div class="metric-box">
+          <div class="m-label">過盤勝率</div>
+          <div id="btKpiWr" class="m-val" style="font-size:17px;">--</div>
+          <div id="btKpiWrSub" class="m-sub">--</div>
+        </div>
+        <div class="metric-box">
+          <div class="m-label">平均理論 EV%</div>
+          <div id="btKpiEv" class="m-val" style="font-size:17px;">--</div>
+          <div id="btKpiEvSub" class="m-sub">--</div>
+        </div>
+        <div class="metric-box">
+          <div class="m-label">總報酬率 ROI</div>
+          <div id="btKpiRoi" class="m-val" style="font-size:17px;">--</div>
+          <div id="btKpiRoiSub" class="m-sub">--</div>
+        </div>
+        <div class="metric-box">
+          <div class="m-label">最大回撤 MDD</div>
+          <div id="btKpiMdd" class="m-val" style="font-size:17px;">--</div>
+          <div id="btKpiMddSub" class="m-sub">--</div>
+        </div>
+        <div class="metric-box">
+          <div class="m-label">期末資金 / 連敗</div>
+          <div id="btKpiEq" class="m-val" style="font-size:17px;">--</div>
+          <div id="btKpiEqSub" class="m-sub">--</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>資金曲線（實線＝實際資金 ｜ 藍虛線＝理論 EV 期望線）</span>
+        </div>
+        <div id="btChartWrap" style="width:100%;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>⚠️ 風險警示與模型健康診斷</span></div>
+        <div id="btAlerts"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span id="btTradesTitle">歷史賽果與收盤賠率逐場明細</span></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th><th>日期</th><th class="left">對戰</th><th class="left">方向盤口</th>
+                <th>賠率</th><th>EV%</th><th>比分</th><th>判定</th><th>損益</th><th>資金</th><th>回撤</th>
+              </tr>
+            </thead>
+            <tbody id="btTradesBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <div class="footer-note">NBA &amp; 足球四大聯賽 賽前客觀數據情報分析儀 v2.6｜所有數據、四要素與歷史統計僅供賽事研究參考</div>
   </main>
 
@@ -741,6 +842,6 @@
     </div>
   </div>
 
-  <script src="./app.js?v=2.7.0"></script>
+  <script src="./app.js?v=2.8.0"></script>
 </body>
 </html>

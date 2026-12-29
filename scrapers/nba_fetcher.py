@@ -25,6 +25,7 @@ from scrapers.odds_fetcher import (
     merge_bookmakers,
     parse_espn_bookmaker_odds,
 )
+from scrapers.tw_json_loader import load_tw_parlay_games
 
 logger = logging.getLogger(__name__)
 
@@ -62,8 +63,9 @@ class NBAFetcher:
         *,
         date_yyyymmdd: str | None = None,
         use_demo: bool = False,
+        prefer_tw_json: bool = True,
     ) -> FetchResult:
-        """取得 NBA 即時比分、完整賽前數據與莊家賠率，保證永不拋出未處理例外。"""
+        """取得 NBA 即時比分、完整賽前數據與盤口（預設優先讀取台灣運彩過 2 關 JSON，異常或過期自動降級 ESPN）。"""
         now_tw = datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
         if use_demo:
@@ -76,6 +78,25 @@ class NBAFetcher:
                 message=f"已載入模擬測試資料（Demo Mode，共 {len(demo_games)} 場，含即時比分與多莊家比價）",
                 updated_at=now_tw,
             )
+
+        # 優先嘗試載入本機台灣運彩 2 關以內（含單場）情報 JSON（未指定特定歷史日期時）
+        if prefer_tw_json and not date_yyyymmdd:
+            tw_games, tw_updated, skip_reason = load_tw_parlay_games(sport="nba")
+            if tw_games and skip_reason is None:
+                self.db.save_games(tw_games, is_demo=False)
+                self.db.save_odds_snapshots(tw_games, is_demo=False)
+                settled = self.db.settle_logs_from_games(tw_games)
+                single_cnt = sum(1 for g in tw_games if (g.get("raw") or {}).get("is_single"))
+                settled_tag = f" ｜ 自動對獎 {settled} 筆" if settled > 0 else ""
+                upd_short = tw_updated[:16] if tw_updated else now_tw[:16]
+                return FetchResult(
+                    games=tw_games,
+                    source="tw_parlay_json",
+                    message=f"已載入台灣運彩籃球 2 關內共 {len(tw_games)} 場（單場 {single_cnt} 場｜更新：{upd_short}）{settled_tag}",
+                    updated_at=tw_updated or now_tw,
+                )
+            if skip_reason:
+                logger.info("台灣運彩 JSON 未啟用（%s），自動降級使用 ESPN 國際盤抓取。", skip_reason)
 
         try:
             scoreboard_data = self._get_json(
@@ -120,6 +141,7 @@ class NBAFetcher:
 
             if games:
                 self.db.save_games(games, is_demo=False)
+                self.db.save_odds_snapshots(games, is_demo=False)
                 settled = self.db.settle_logs_from_games(games)
                 live_cnt = sum(1 for g in games if (g.get("raw") or {}).get("game_state") == "in")
                 final_cnt = sum(1 for g in games if (g.get("raw") or {}).get("game_state") == "post")
@@ -146,10 +168,52 @@ class NBAFetcher:
             logger.warning("ESPN 即時抓取失敗，嘗試降級讀取 SQLite 快取：%s", err_msg)
             return self._fallback_to_cache(error_detail=err_msg, fallback_time=now_tw)
 
-    def fetch_game_detail(self, game_id: str) -> dict[str, Any]:
-        """背景抓取單場進階數據（FG%、3P%、REB、AST、STL、BLK、TOV、BPI 預測與對戰紀錄）。"""
-        if not game_id or game_id.startswith("DEMO_"):
+    def fetch_tw_all_games(
+        self,
+        *,
+        sport: str = "all",
+        parlay_filter: str = "all",
+    ) -> FetchResult:
+        """載入台灣運彩全運動種類 2 關以內（含單場）賽事；若 JSON 異常或過期，安全降級回 ESPN NBA。"""
+        now_tw = datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        tw_games, tw_updated, skip_reason = load_tw_parlay_games(
+            sport=sport,
+            parlay_filter=parlay_filter,
+        )
+        if tw_games and skip_reason is None:
+            self.db.save_games(tw_games, is_demo=False)
+            self.db.save_odds_snapshots(tw_games, is_demo=False)
+            settled = self.db.settle_logs_from_games(tw_games)
+            single_cnt = sum(1 for g in tw_games if (g.get("raw") or {}).get("is_single"))
+            parlay2_cnt = len(tw_games) - single_cnt
+            settled_tag = f" ｜ 自動對獎 {settled} 筆" if settled > 0 else ""
+            upd_short = tw_updated[:16] if tw_updated else now_tw[:16]
+            return FetchResult(
+                games=tw_games,
+                source="tw_parlay_json",
+                message=(
+                    f"已載入台灣運彩全運動 2 關內共 {len(tw_games)} 場"
+                    f"（單場 {single_cnt} / 過2關 {parlay2_cnt}｜更新：{upd_short}）{settled_tag}"
+                ),
+                updated_at=tw_updated or now_tw,
+            )
+        logger.info("台灣運彩全運動 JSON 未啟用（%s），降級回 ESPN NBA。", skip_reason)
+        return self.fetch_games(date_yyyymmdd=None, use_demo=False, prefer_tw_json=False)
+
+    def fetch_game_detail(
+        self,
+        game_id: str,
+        *,
+        home_team_id: str = "",
+        away_team_id: str = "",
+        home_abbr: str = "",
+        away_abbr: str = "",
+    ) -> dict[str, Any]:
+        """背景抓取單場進階數據（Boxscore、BPI、對戰紀錄、兩隊賽季四要素效率與近 5/10 場得失分）。"""
+        if not game_id:
             return {}
+        if game_id.startswith("DEMO_"):
+            return self.get_demo_detail(game_id)
         try:
             data = self._get_json(config.ESPN_SUMMARY_URL, params={"event": game_id})
             if not isinstance(data, dict):
@@ -160,7 +224,28 @@ class NBAFetcher:
                 "bpi_home_win_prob": None,
                 "season_series": "",
                 "summary_bookmakers": [],
+                "intel": {"home": {}, "away": {}},
             }
+
+            # 從 header 補齊主客隊 ID 與縮寫（相容舊呼叫端）
+            header_comp = ((data.get("header") or {}).get("competitions") or [{}])[0] or {}
+            for comp_t in header_comp.get("competitors") or []:
+                t_obj = comp_t.get("team") or {}
+                tid = str(t_obj.get("id", "")).strip()
+                _, std_ab = config.translate_team_name(
+                    abbr=str(t_obj.get("abbreviation", "")),
+                    en_name=str(t_obj.get("displayName", "")),
+                )
+                if comp_t.get("homeAway") == "home":
+                    if not home_team_id and tid:
+                        home_team_id = tid
+                    if not home_abbr and std_ab:
+                        home_abbr = std_ab
+                elif comp_t.get("homeAway") == "away":
+                    if not away_team_id and tid:
+                        away_team_id = tid
+                    if not away_abbr and std_ab:
+                        away_abbr = std_ab
 
             # 1. 雙方進階攻防數據（boxscore.teams）
             for team_entry in (data.get("boxscore") or {}).get("teams") or []:
@@ -197,10 +282,173 @@ class NBAFetcher:
             if pickcenter:
                 detail["summary_bookmakers"] = parse_espn_bookmaker_odds(pickcenter)
 
+            # 5. 並行抓取兩隊賽季四要素（Four Factors）與近 5/10 場得失分節奏
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                f_h_stats = pool.submit(self._fetch_team_season_intel_safe, home_team_id)
+                f_a_stats = pool.submit(self._fetch_team_season_intel_safe, away_team_id)
+                f_h_rec = pool.submit(self._fetch_team_recent_games_safe, home_team_id)
+                f_a_rec = pool.submit(self._fetch_team_recent_games_safe, away_team_id)
+
+                h_season = f_h_stats.result()
+                a_season = f_a_stats.result()
+                h_recent = f_h_rec.result()
+                a_recent = f_a_rec.result()
+
+            detail["intel"] = {
+                "home": {**h_season, **h_recent},
+                "away": {**a_season, **a_recent},
+            }
+
             return detail
         except Exception as exc:
             logger.warning("抓取單場進階數據 (event=%s) 失敗，將略過：%s", game_id, exc)
             return {}
+
+    def _fetch_team_season_intel_safe(self, team_id: str) -> dict[str, Any]:
+        """從 ESPN team statistics 端點安全取得賽季進階數據並計算 Four Factors 與估算節奏。"""
+        base: dict[str, Any] = {
+            "fg_pct": None,
+            "three_pct": None,
+            "ft_pct": None,
+            "efg_pct": None,
+            "tov_pct": None,
+            "orb_pct": None,
+            "ftr": None,
+            "pace_est": None,
+            "ortg_est": None,
+            "avg_reb": None,
+            "avg_ast": None,
+            "avg_tov": None,
+        }
+        if not team_id:
+            return base
+        try:
+            url = config.ESPN_TEAM_STATS_URL_TMPL.format(team_id=team_id)
+            data = self._get_json(url)
+            if not isinstance(data, dict):
+                return base
+
+            raw_stats: dict[str, float] = {}
+            cats = ((data.get("results") or {}).get("stats") or {}).get("categories") or []
+            if not cats:
+                cats = (data.get("splits") or {}).get("categories") or []
+            for cat in cats:
+                for st in cat.get("stats") or []:
+                    nm = str(st.get("name", "")).strip()
+                    val = _safe_float(st.get("value"))
+                    if nm and val is not None:
+                        raw_stats[nm] = val
+
+            fgm = raw_stats.get("avgFieldGoalsMade")
+            fga = raw_stats.get("avgFieldGoalsAttempted")
+            tpm = raw_stats.get("avgThreePointFieldGoalsMade")
+            fta = raw_stats.get("avgFreeThrowsAttempted")
+            orb = raw_stats.get("avgOffensiveRebounds")
+            drb = raw_stats.get("avgDefensiveRebounds")
+            reb = raw_stats.get("avgRebounds")
+            ast = raw_stats.get("avgAssists")
+            tov = raw_stats.get("avgTurnovers") or raw_stats.get("avgTotalTurnovers")
+            pts = raw_stats.get("avgPoints")
+
+            base["fg_pct"] = round(raw_stats["fieldGoalPct"], 1) if "fieldGoalPct" in raw_stats else None
+            base["three_pct"] = round(raw_stats["threePointFieldGoalPct"], 1) if "threePointFieldGoalPct" in raw_stats else None
+            base["ft_pct"] = round(raw_stats["freeThrowPct"], 1) if "freeThrowPct" in raw_stats else None
+            base["avg_reb"] = round(reb, 1) if reb is not None else None
+            base["avg_ast"] = round(ast, 1) if ast is not None else None
+            base["avg_tov"] = round(tov, 1) if tov is not None else None
+
+            # 四要素計算（Four Factors）
+            if fgm is not None and fga and fga > 0:
+                tp_val = tpm if tpm is not None else 0.0
+                base["efg_pct"] = round(((fgm + 0.5 * tp_val) / fga) * 100.0, 1)
+                if fta is not None:
+                    base["ftr"] = round((fta / fga) * 100.0, 1)
+
+            if fga is not None and fta is not None and tov is not None:
+                orb_val = orb if orb is not None else 0.0
+                poss = fga - orb_val + tov + 0.44 * fta
+                if poss > 0:
+                    base["pace_est"] = round(poss, 1)
+                    base["tov_pct"] = round((tov / (fga + 0.44 * fta + tov)) * 100.0, 1)
+                    if pts is not None:
+                        base["ortg_est"] = round((pts / poss) * 100.0, 1)
+
+            if orb is not None and drb is not None and (orb + drb) > 0:
+                # 若無對手防守籃板欄位，以聯盟平均對手防守籃板比率近似 ORB%（orb / (orb + 33.5)）
+                base["orb_pct"] = round((orb / (orb + 33.5)) * 100.0, 1)
+        except Exception as exc:
+            logger.warning("抓取球隊賽季進階數據失敗 (team_id=%s): %s", team_id, exc)
+        return base
+
+    def _fetch_team_recent_games_safe(self, team_id: str) -> dict[str, Any]:
+        """從 ESPN team schedule 端點取得近 5 / 近 10 場完賽得失分、總分與淨勝分統計。"""
+        base: dict[str, Any] = {
+            "l5_ppg": None,
+            "l5_opp_ppg": None,
+            "l5_total": None,
+            "l5_margin": None,
+            "l10_ppg": None,
+            "l10_opp_ppg": None,
+            "l10_total": None,
+            "l10_margin": None,
+            "l10_record_calc": "",
+            "l10_sample": 0,
+            "recent_margins": [],
+        }
+        if not team_id:
+            return base
+        try:
+            url = config.ESPN_TEAM_SCHEDULE_URL_TMPL.format(team_id=team_id)
+            data = self._get_json(url)
+            if not isinstance(data, dict):
+                return base
+
+            finished: list[tuple[int, int]] = []
+            for ev in data.get("events") or []:
+                comp = ((ev.get("competitions") or [None])[0]) or {}
+                st_type = (comp.get("status") or {}).get("type") or {}
+                if str(st_type.get("state", "")).lower() != "post":
+                    continue
+                my_sc: int | None = None
+                opp_sc: int | None = None
+                for c in comp.get("competitors") or []:
+                    tid = str((c.get("team") or {}).get("id", "")).strip()
+                    sc_obj = c.get("score")
+                    sc_val = sc_obj.get("value") if isinstance(sc_obj, dict) else sc_obj
+                    sc_num = _safe_float(sc_val)
+                    if sc_num is None:
+                        continue
+                    if tid == str(team_id):
+                        my_sc = int(round(sc_num))
+                    else:
+                        opp_sc = int(round(sc_num))
+                if my_sc is not None and opp_sc is not None:
+                    finished.append((my_sc, opp_sc))
+
+            if not finished:
+                return base
+
+            l10 = finished[-10:]
+            l5 = finished[-5:]
+            n10 = len(l10)
+            n5 = len(l5)
+
+            base["l10_sample"] = n10
+            base["l10_ppg"] = round(sum(x[0] for x in l10) / n10, 1)
+            base["l10_opp_ppg"] = round(sum(x[1] for x in l10) / n10, 1)
+            base["l10_total"] = round(sum(x[0] + x[1] for x in l10) / n10, 1)
+            base["l10_margin"] = round(sum(x[0] - x[1] for x in l10) / n10, 1)
+            wins10 = sum(1 for x in l10 if x[0] > x[1])
+            base["l10_record_calc"] = f"{wins10}-{n10 - wins10}"
+            base["recent_margins"] = [x[0] - x[1] for x in l10]
+
+            base["l5_ppg"] = round(sum(x[0] for x in l5) / n5, 1)
+            base["l5_opp_ppg"] = round(sum(x[1] for x in l5) / n5, 1)
+            base["l5_total"] = round(sum(x[0] + x[1] for x in l5) / n5, 1)
+            base["l5_margin"] = round(sum(x[0] - x[1] for x in l5) / n5, 1)
+        except Exception as exc:
+            logger.warning("抓取球隊近 5/10 場賽果失敗 (team_id=%s): %s", team_id, exc)
+        return base
 
     # ------------------------------------------------------------------
     # HTTP 基礎請求（嚴格 timeout 與瀏覽器 UA）
@@ -317,8 +565,8 @@ class NBAFetcher:
         return by_team
 
     def _fetch_recent_schedule_safe(self, slate_date: str) -> dict[int, set[str]]:
-        """查詢前 1~3 天出賽球隊集合（key=1,2,3 天前），用於計算休兵天數、B2B 與 4 天 3 戰。"""
-        days_map: dict[int, set[str]] = {1: set(), 2: set(), 3: set()}
+        """查詢前 1~7 天出賽球隊集合（key=1..7 天前），用於計算休兵天數、B2B、4 天 3 戰與近 7 天場數。"""
+        days_map: dict[int, set[str]] = {d: set() for d in range(1, 8)}
         try:
             base_dt = datetime.strptime(slate_date, "%Y-%m-%d")
         except ValueError:
@@ -347,8 +595,8 @@ class NBAFetcher:
                 logger.warning("抓取前 %d 天賽程失敗，略過：%s", offset, exc)
             return offset, teams
 
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            for offset, teams in pool.map(_fetch_day, (1, 2, 3)):
+        with ThreadPoolExecutor(max_workers=7) as pool:
+            for offset, teams in pool.map(_fetch_day, (1, 2, 3, 4, 5, 6, 7)):
                 days_map[offset] = teams
         return days_map
 
@@ -393,9 +641,9 @@ class NBAFetcher:
             )
             status_zh = config.translate_game_status(raw_status, state=game_state)
 
-            # 休兵天數、B2B 與 4 天 3 戰（近 3 天已打 >= 2 場 + 今日 = 4 天 3 戰）
-            home_rest_days, home_b2b, home_3in4 = _calc_rest_and_fatigue(home_info["abbr"], recent_schedule)
-            away_rest_days, away_b2b, away_3in4 = _calc_rest_and_fatigue(away_info["abbr"], recent_schedule)
+            # 休兵天數、B2B、4 天 3 戰與近 7 天出賽場數
+            home_rest_days, home_b2b, home_3in4, home_games_7d = _calc_rest_and_fatigue(home_info["abbr"], recent_schedule)
+            away_rest_days, away_b2b, away_3in4, away_games_7d = _calc_rest_and_fatigue(away_info["abbr"], recent_schedule)
 
             # 多莊家賠率合併（優先 The Odds API 的 Bet365 / Pinnacle，再接 ESPN 內建 DraftKings）
             espn_books = parse_espn_bookmaker_odds(comp.get("odds"))
@@ -447,6 +695,8 @@ class NBAFetcher:
                 "odds_details": odds_details,
                 "injuries": combined_injuries,
                 "raw": {
+                    "home_team_id": home_info["id"],
+                    "away_team_id": away_info["id"],
                     "home_short": home_info["short_zh"],
                     "away_short": away_info["short_zh"],
                     "game_state": game_state,
@@ -470,6 +720,8 @@ class NBAFetcher:
                     "away_rest_days": away_rest_days,
                     "home_3in4": home_3in4,
                     "away_3in4": away_3in4,
+                    "home_games_7d": home_games_7d,
+                    "away_games_7d": away_games_7d,
                     "bookmakers": bookmakers,
                     "odds_provider": primary_book.get("bookmaker", ""),
                     "open_spread": primary_book.get("open_spread"),
@@ -677,6 +929,8 @@ class NBAFetcher:
                     "away_rest_days": 0,
                     "home_3in4": False,
                     "away_3in4": True,
+                    "home_games_7d": 2,
+                    "away_games_7d": 4,
                     "odds_provider": "Bet365 (模擬)",
                     "open_spread": -4.5,
                     "home_spread_odds": 1.91,
@@ -787,6 +1041,8 @@ class NBAFetcher:
                     "away_rest_days": 2,
                     "home_3in4": False,
                     "away_3in4": False,
+                    "home_games_7d": 4,
+                    "away_games_7d": 2,
                     "odds_provider": "Bet365 (模擬)",
                     "open_spread": -7.0,
                     "home_spread_odds": 1.90,
@@ -854,6 +1110,8 @@ class NBAFetcher:
                     "away_rest_days": 1,
                     "home_3in4": False,
                     "away_3in4": False,
+                    "home_games_7d": 3,
+                    "away_games_7d": 3,
                     "odds_provider": "DraftKings (模擬)",
                     "home_spread_odds": 1.91,
                     "away_spread_odds": 1.91,
@@ -877,6 +1135,65 @@ class NBAFetcher:
                 "updated_at": now_ts,
             },
         ]
+
+
+    @staticmethod
+    def get_demo_detail(game_id: str) -> dict[str, Any]:
+        """提供模擬模式單場進階四要素與近 5/10 場情報資料。"""
+        presets: dict[str, dict[str, Any]] = {
+            "DEMO_DEN_LAL": {
+                "bpi_home_win_prob": 64.2,
+                "season_series": "金塊 1-0 領先 (模擬)",
+                "intel": {
+                    "home": {
+                        "fg_pct": 49.6, "three_pct": 38.1, "ft_pct": 78.4,
+                        "efg_pct": 56.2, "tov_pct": 12.1, "orb_pct": 26.8, "ftr": 25.4,
+                        "pace_est": 99.4, "ortg_est": 118.9, "avg_reb": 45.8, "avg_ast": 30.2, "avg_tov": 12.8,
+                        "l5_ppg": 121.4, "l5_opp_ppg": 110.2, "l5_total": 231.6, "l5_margin": 11.2,
+                        "l10_ppg": 119.1, "l10_opp_ppg": 111.5, "l10_total": 230.6, "l10_margin": 7.6,
+                        "l10_record_calc": "8-2", "l10_sample": 10,
+                    },
+                    "away": {
+                        "fg_pct": 47.4, "three_pct": 35.6, "ft_pct": 79.1,
+                        "efg_pct": 53.1, "tov_pct": 13.8, "orb_pct": 23.4, "ftr": 28.2,
+                        "pace_est": 100.6, "ortg_est": 112.7, "avg_reb": 43.2, "avg_ast": 26.5, "avg_tov": 14.3,
+                        "l5_ppg": 110.8, "l5_opp_ppg": 114.6, "l5_total": 225.4, "l5_margin": -3.8,
+                        "l10_ppg": 112.9, "l10_opp_ppg": 113.1, "l10_total": 226.0, "l10_margin": -0.2,
+                        "l10_record_calc": "5-5", "l10_sample": 10,
+                    },
+                },
+            },
+            "DEMO_BOS_NYK": {
+                "bpi_home_win_prob": 61.5,
+                "season_series": "塞爾提克 1-0 領先 (模擬)",
+                "intel": {
+                    "home": {
+                        "fg_pct": 48.2, "three_pct": 38.9, "ft_pct": 81.2,
+                        "efg_pct": 57.4, "tov_pct": 11.4, "orb_pct": 25.1, "ftr": 23.8,
+                        "pace_est": 98.2, "ortg_est": 122.6, "avg_reb": 46.1, "avg_ast": 27.1, "avg_tov": 11.9,
+                        "l5_ppg": 122.0, "l5_opp_ppg": 109.8, "l5_total": 231.8, "l5_margin": 12.2,
+                        "l10_ppg": 120.8, "l10_opp_ppg": 110.6, "l10_total": 231.4, "l10_margin": 10.2,
+                        "l10_record_calc": "9-1", "l10_sample": 10,
+                    },
+                    "away": {
+                        "fg_pct": 47.9, "three_pct": 37.2, "ft_pct": 78.6,
+                        "efg_pct": 54.6, "tov_pct": 12.6, "orb_pct": 27.9, "ftr": 24.5,
+                        "pace_est": 96.4, "ortg_est": 119.9, "avg_reb": 44.5, "avg_ast": 26.8, "avg_tov": 13.0,
+                        "l5_ppg": 114.2, "l5_opp_ppg": 110.0, "l5_total": 224.2, "l5_margin": 4.2,
+                        "l10_ppg": 115.1, "l10_opp_ppg": 110.9, "l10_total": 226.0, "l10_margin": 4.2,
+                        "l10_record_calc": "7-3", "l10_sample": 10,
+                    },
+                },
+            },
+        }
+        chosen = presets.get(game_id) or presets["DEMO_DEN_LAL"]
+        return {
+            "team_stats": {},
+            "bpi_home_win_prob": chosen["bpi_home_win_prob"],
+            "season_series": chosen["season_series"],
+            "summary_bookmakers": [],
+            "intel": chosen["intel"],
+        }
 
 
 def localize_game_dict(game: dict[str, Any]) -> dict[str, Any]:
@@ -914,8 +1231,8 @@ def localize_game_dict(game: dict[str, Any]) -> dict[str, Any]:
 def _calc_rest_and_fatigue(
     abbr: str,
     recent_schedule: dict[int, set[str]],
-) -> tuple[int, bool, bool]:
-    """依前 1~3 天出賽紀錄推算 (休兵天數, 是否 B2B, 是否 4 天內第 3 戰)。"""
+) -> tuple[int, bool, bool, int]:
+    """依前 1~7 天出賽紀錄推算 (休兵天數, 是否 B2B, 是否 4 天內第 3 戰, 近 7 天出賽場數)。"""
     played_1 = abbr in recent_schedule.get(1, set())
     played_2 = abbr in recent_schedule.get(2, set())
     played_3 = abbr in recent_schedule.get(3, set())
@@ -931,7 +1248,8 @@ def _calc_rest_and_fatigue(
 
     games_in_prev_3 = int(played_1) + int(played_2) + int(played_3)
     is_three_in_four = games_in_prev_3 >= 2
-    return rest_days, played_1, is_three_in_four
+    games_last_7d = sum(1 for d in range(1, 8) if abbr in recent_schedule.get(d, set()))
+    return rest_days, played_1, is_three_in_four, games_last_7d
 
 
 def _build_spread_label_zh(

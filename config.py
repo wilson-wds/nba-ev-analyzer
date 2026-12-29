@@ -16,9 +16,30 @@ else:
 
 DB_PATH = APP_DIR / "nba_data.db"
 LOG_PATH = APP_DIR / "nba_analyzer.log"
+TW_PARLAY_JSON_PATH = APP_DIR / "data" / "tw_sports_parlay.json"
+TW_PARLAY_MAX_AGE_HOURS: float = 12.0
 
-APP_TITLE = "NBA & 足球四大聯賽 運彩期望值分析工具"
-APP_VERSION = "2.5.0"
+SPORT_ZH_NAMES: dict[str, str] = {
+    "nba": "籃球",
+    "basketball": "籃球",
+    "soccer": "足球",
+    "baseball": "棒球",
+    "hockey": "冰球",
+    "tennis": "網球",
+    "badminton": "羽球",
+    "volleyball": "排球",
+    "football": "美式足球",
+    "esports": "電競",
+    "other": "其他運動",
+}
+
+
+def translate_sport_name(sport: str) -> str:
+    key = (sport or "other").strip().lower()
+    return SPORT_ZH_NAMES.get(key, sport or "其他運動")
+
+APP_TITLE = "NBA & 足球四大聯賽 賽前數據情報與統計分析儀"
+APP_VERSION = "2.6.0"
 
 # ---------------------------------------------------------------------------
 # 模型權重與預設參數（單位：分）
@@ -41,7 +62,9 @@ SPLIT_ADVANTAGE_CAP: float = 1.8
 EDGE_ALERT_THRESHOLD: float = 2.0        # 盤口價值差 > 2.0 分標記為「值得關注」
 TOTAL_EDGE_ALERT_THRESHOLD: float = 3.0  # 大小分盤口價值差 > 3.0 分標記為「值得關注」
 KELLY_FRACTION: float = 0.25             # 1/4 凱利公式（保守注碼控制）
-LOGISTIC_SCALE: float = 7.0              # 讓分差轉勝率之 Logistic 尺度參數
+LOGISTIC_SCALE: float = 8.5              # 讓分差轉勝率之 Logistic 尺度參數（貼合 NBA 實際分差標準差）
+MARKET_EDGE_SHRINKAGE: float = 0.55      # 市場效率收斂係數（避免模型重複計入盤口已反映之公開實力）
+MIN_CONFIDENCE_FOR_POSITIVE: int = 60    # 正向 EV 需同時滿足之多因子綜合可信度最低門檻（0~100）
 TOTAL_LOGISTIC_SCALE: float = 10.0       # 大小分差轉勝率之 Logistic 尺度參數
 DEFAULT_DECIMAL_ODDS: float = 1.75       # 無莊家賠率時之預設小數賠率
 LEAGUE_AVG_PPG: float = 113.5            # NBA 聯盟基準場均得分（推估總分用）
@@ -117,6 +140,12 @@ ESPN_STANDINGS_URL = (
 )
 ESPN_SUMMARY_URL = (
     "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary"
+)
+ESPN_TEAM_STATS_URL_TMPL = (
+    "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{team_id}/statistics"
+)
+ESPN_TEAM_SCHEDULE_URL_TMPL = (
+    "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{team_id}/schedule"
 )
 THE_ODDS_API_URL = (
     "https://api.the-odds-api.com/v4/sports/basketball_nba/odds"

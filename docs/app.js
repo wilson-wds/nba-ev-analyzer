@@ -2095,11 +2095,22 @@ function switchMode(mode) {
     currentGame = null;
     document.getElementById("listView").classList.add("hidden");
     document.getElementById("detailView").classList.remove("open");
+    document.getElementById("backtestView")?.classList.remove("open");
     document.getElementById("historyView").classList.add("open");
     renderHistoryView();
     return;
   }
+  if (mode === "backtest") {
+    currentGame = null;
+    document.getElementById("listView").classList.add("hidden");
+    document.getElementById("detailView").classList.remove("open");
+    document.getElementById("historyView").classList.remove("open");
+    document.getElementById("backtestView")?.classList.add("open");
+    runBacktestClient();
+    return;
+  }
   document.getElementById("historyView").classList.remove("open");
+  document.getElementById("backtestView")?.classList.remove("open");
   closeDetail();
   loadGames(mode);
 }
@@ -2862,6 +2873,365 @@ function saveSettings() {
   localStorage.setItem("nba_the_odds_api_key", k);
   closeSettings();
   loadGames(currentMode);
+}
+
+// =========================================================================
+// 策略回測・ROI・最大回撤・資金曲線・風險警示（第 26 號工作單）
+// =========================================================================
+let btSourceMode = "espn7";
+let btStakeMode = "flat";
+
+function setBtSource(src) {
+  btSourceMode = src;
+  document.querySelectorAll("[data-btsrc]").forEach(b => b.classList.toggle("active", b.dataset.btsrc === src));
+  runBacktestClient();
+}
+
+function setBtStakeMode(mode) {
+  btStakeMode = mode;
+  document.querySelectorAll("[data-btstake]").forEach(b => b.classList.toggle("active", b.dataset.btstake === mode));
+  runBacktestClient();
+}
+
+function _btRollbackRec(rec, won) {
+  if (!rec || !String(rec).includes("-")) return rec || "";
+  const parts = String(rec).trim().split("-");
+  let w = parseInt(parts[0], 10), l = parseInt(parts[1], 10);
+  if (Number.isNaN(w) || Number.isNaN(l)) return rec;
+  if (won && w > 0) w -= 1;
+  else if (!won && l > 0) l -= 1;
+  return `${w}-${l}`;
+}
+
+function getCachedBacktestHistory() {
+  try {
+    const arr = JSON.parse(localStorage.getItem("nba_backtest_history_v1") || "[]");
+    return Array.isArray(arr) ? arr : [];
+  } catch { return []; }
+}
+
+function saveCachedBacktestHistory(rows) {
+  try { localStorage.setItem("nba_backtest_history_v1", JSON.stringify(rows.slice(-400))); } catch {}
+}
+
+async function syncAndRunBacktestClient() {
+  if (btSourceMode === "logs") { runBacktestClient(); return; }
+  const btn = document.getElementById("btnBtSync");
+  const msgEl = document.getElementById("btStatusMsg");
+  const days = btSourceMode === "espn14" ? 14 : 7;
+  if (btn) { btn.disabled = true; btn.textContent = "同步中..."; }
+  msgEl.textContent = `正在抓取 ESPN 近 ${days} 天歷史完賽比分與真實收盤賠率...`;
+
+  try {
+    const existing = getCachedBacktestHistory();
+    const byId = new Map(existing.map(x => [String(x.game_id), x]));
+    const nowTwMs = Date.now() + 8 * 3600 * 1000;
+    const dates = [];
+    for (let off = days + 1; off >= 1; off--) {
+      const dt = new Date(nowTwMs - off * 86400000);
+      const ymd = `${dt.getUTCFullYear()}${String(dt.getUTCMonth() + 1).padStart(2, "0")}${String(dt.getUTCDate()).padStart(2, "0")}`;
+      dates.push(ymd);
+    }
+
+    const dayEvents = {};
+    await Promise.all(dates.map(async ymd => {
+      try {
+        const d = await fetchJson(`${CFG.ESPN_SCOREBOARD}?dates=${ymd}`, 9000);
+        dayEvents[ymd] = d.events || [];
+      } catch { dayEvents[ymd] = []; }
+    }));
+
+    const playedByDate = {};
+    const toFetchOdds = [];
+    for (let i = 0; i < dates.length; i++) {
+      const ymd = dates[i];
+      const prevSet = i > 0 ? (playedByDate[dates[i - 1]] || new Set()) : new Set();
+      const todaySet = new Set();
+      for (const ev of dayEvents[ymd] || []) {
+        const comp = ev.competitions?.[0];
+        const hC = (comp?.competitors || []).find(c => c.homeAway === "home");
+        const aC = (comp?.competitors || []).find(c => c.homeAway === "away");
+        if (!hC || !aC) continue;
+        const hT = translateTeam(hC.team?.abbreviation, hC.team?.displayName);
+        const aT = translateTeam(aC.team?.abbreviation, aC.team?.displayName);
+        todaySet.add(hT.abbr); todaySet.add(aT.abbr);
+        if (i === 0) continue;
+        if (String(ev.status?.type?.state || "").toLowerCase() !== "post") continue;
+        const gid = String(ev.id || "");
+        if (!gid || (byId.has(gid) && byId.get(gid).closing_spread != null)) continue;
+        const hSc = parseInt(hC.score, 10), aSc = parseInt(aC.score, 10);
+        if (Number.isNaN(hSc) || Number.isNaN(aSc)) continue;
+        const getR = (c, t) => (c.records || []).find(r => (r.type || "").toLowerCase() === t || (r.name || "").toLowerCase() === t)?.summary || "";
+        const homeWon = hSc > aSc;
+        toFetchOdds.push({
+          game_id: gid,
+          game_date: `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}`,
+          home_team: hT.full, home_short: hT.short, home_abbr: hT.abbr,
+          away_team: aT.full, away_short: aT.short, away_abbr: aT.abbr,
+          home_record: _btRollbackRec(getR(hC, "total"), homeWon),
+          away_record: _btRollbackRec(getR(aC, "total"), !homeWon),
+          home_home_record: _btRollbackRec(getR(hC, "home"), homeWon),
+          away_away_record: _btRollbackRec(getR(aC, "road"), !homeWon),
+          home_b2b: prevSet.has(hT.abbr), away_b2b: prevSet.has(aT.abbr),
+          home_score: hSc, away_score: aSc,
+          closing_spread: null, closing_total: null, home_spread_odds: null, away_spread_odds: null, odds_provider: "",
+        });
+      }
+      playedByDate[ymd] = todaySet;
+    }
+
+    msgEl.textContent = `找到 ${toFetchOdds.length} 場新完賽，正在擷取真實收盤讓分與賠率...`;
+    const batchSize = 6;
+    for (let i = 0; i < toFetchOdds.length; i += batchSize) {
+      const slice = toFetchOdds.slice(i, i + batchSize);
+      await Promise.all(slice.map(async rec => {
+        try {
+          const sd = await fetchJson(`${CFG.ESPN_SUMMARY}?event=${encodeURIComponent(rec.game_id)}`, 8000);
+          const books = parseEspnBooks(sd.pickcenter || []);
+          if (books.length) {
+            rec.closing_spread = books[0].home_spread;
+            rec.closing_total = books[0].over_under;
+            rec.home_spread_odds = books[0].home_spread_odds;
+            rec.away_spread_odds = books[0].away_spread_odds;
+            rec.odds_provider = books[0].bookmaker;
+          }
+        } catch {}
+        byId.set(rec.game_id, rec);
+      }));
+    }
+
+    const merged = Array.from(byId.values()).sort((a, b) => String(a.game_date).localeCompare(String(b.game_date)) || String(a.game_id).localeCompare(String(b.game_id)));
+    saveCachedBacktestHistory(merged);
+    msgEl.textContent = `同步完成！本機已快取 ${merged.filter(x => x.closing_spread != null).length} 場含收盤賠率之 NBA 歷史賽事。`;
+  } catch (err) {
+    msgEl.textContent = `同步異常：${err.message}`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "🔄 同步賽果賠率"; }
+    runBacktestClient();
+  }
+}
+
+function runBacktestClient() {
+  const minEv = Number(document.getElementById("btMinEv")?.value || 0);
+  const minEdge = Number(document.getElementById("btMinEdge")?.value || 0);
+  const initBankroll = Math.max(100, Number(document.getElementById("btBankroll")?.value || 10000));
+  const flatStake = Math.max(10, Math.round(initBankroll * 0.02));
+
+  let candidates = [];
+  let totalScanned = 0;
+
+  if (btSourceMode === "logs") {
+    const logs = getHistoryLogs().filter(x => ["win", "loss", "push"].includes(String(x.spread_outcome || "").toLowerCase())).reverse();
+    totalScanned = logs.length;
+    for (const it of logs) {
+      const ev = Number(it.ev_percent || 0), edge = Number(it.edge || 0);
+      if (ev < minEv || edge < minEdge) continue;
+      candidates.push({
+        game_date: String(it.time || "").slice(0, 10),
+        matchup: it.matchup || "",
+        side_label: it.evaluated_side_label || "",
+        decimal_odds: Number(it.decimal_odds || CFG.DEFAULT_ODDS),
+        edge, ev_percent: ev, kelly_pct: Number(it.kelly_fraction_pct || 0),
+        actual_home_score: Number(it.actual_home_score || 0),
+        actual_away_score: Number(it.actual_away_score || 0),
+        outcome: String(it.spread_outcome).toLowerCase(),
+      });
+    }
+  } else {
+    const days = btSourceMode === "espn14" ? 14 : 7;
+    const cutoffDt = new Date(Date.now() + 8 * 3600 * 1000 - (days + 1) * 86400000);
+    const cutoff = `${cutoffDt.getUTCFullYear()}-${String(cutoffDt.getUTCMonth() + 1).padStart(2, "0")}-${String(cutoffDt.getUTCDate()).padStart(2, "0")}`;
+    const rows = getCachedBacktestHistory().filter(r => r.closing_spread != null && r.game_date >= cutoff);
+    totalScanned = rows.length;
+    for (const r of rows) {
+      const g = {
+        home_team: r.home_team, home_abbr: r.home_abbr, away_team: r.away_team, away_abbr: r.away_abbr,
+        home_record: r.home_record, away_record: r.away_record,
+        home_home_record: r.home_home_record, away_away_record: r.away_away_record,
+        home_last10: "", away_last10: "", home_b2b: !!r.home_b2b, away_b2b: !!r.away_b2b,
+        raw: { home_short: r.home_short || r.home_team, away_short: r.away_short || r.away_team },
+      };
+      try {
+        const pred = evaluateGame(g, {
+          home_b2b: !!r.home_b2b, away_b2b: !!r.away_b2b,
+          home_injury_penalty: 0, away_injury_penalty: 0,
+          market_spread: Number(r.closing_spread),
+          market_total: r.closing_total,
+          decimal_odds: CFG.DEFAULT_ODDS,
+          home_spread_odds: r.home_spread_odds,
+          away_spread_odds: r.away_spread_odds,
+          bet_side: "auto",
+          odds_source: r.odds_provider || "收盤盤",
+          use_manual_odds: false,
+        });
+        if (pred.ev_percent < minEv || pred.edge < minEdge) continue;
+        const diff = (Number(r.home_score) - Number(r.away_score)) + Number(r.closing_spread);
+        let outcome = "push";
+        if (Math.abs(diff) > 1e-9) {
+          outcome = pred.evaluated_side === "away" ? (diff < 0 ? "win" : "loss") : (diff > 0 ? "win" : "loss");
+        }
+        candidates.push({
+          game_date: r.game_date,
+          matchup: `${g.raw.away_short} @ ${g.raw.home_short}`,
+          side_label: pred.evaluated_side_label,
+          decimal_odds: pred.decimal_odds,
+          edge: pred.edge,
+          ev_percent: pred.ev_percent,
+          kelly_pct: pred.kelly_fraction_pct,
+          actual_home_score: Number(r.home_score),
+          actual_away_score: Number(r.away_score),
+          outcome,
+        });
+      } catch {}
+    }
+  }
+
+  // 模擬資金曲線與 MDD
+  let equity = initBankroll, expEq = initBankroll, peak = initBankroll, peakDate = "起始";
+  let maxDdPct = 0, maxDdAmt = 0, mddRange = "--";
+  let wins = 0, losses = 0, pushes = 0, totalStaked = 0, netProfit = 0, sumEv = 0, sumOdds = 0;
+  let curLoss = 0, maxLoss = 0;
+  const trades = [];
+  const curve = [{ step: 0, date: "起始", equity, expEq, outcome: "start" }];
+
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    const stake = btStakeMode === "kelly"
+      ? (c.kelly_pct > 0 ? Math.max(10, equity * Math.min(c.kelly_pct, 5) / 100) : Math.max(10, equity * 0.01))
+      : Math.min(flatStake, equity);
+    if (stake <= 0) break;
+    let profit = 0;
+    if (c.outcome === "win") { profit = stake * (c.decimal_odds - 1); wins++; totalStaked += stake; curLoss = 0; }
+    else if (c.outcome === "loss") { profit = -stake; losses++; totalStaked += stake; curLoss++; maxLoss = Math.max(maxLoss, curLoss); }
+    else { pushes++; }
+
+    equity = Math.max(0, equity + profit);
+    expEq += stake * (c.ev_percent / 100);
+    netProfit += profit;
+    sumEv += c.ev_percent;
+    sumOdds += c.decimal_odds;
+
+    if (equity >= peak) { peak = equity; peakDate = c.game_date; }
+    const ddAmt = Math.max(0, peak - equity);
+    const ddPct = peak > 0 ? (ddAmt / peak) * 100 : 0;
+    if (ddPct > maxDdPct) { maxDdPct = ddPct; maxDdAmt = ddAmt; mddRange = `${peakDate}→${c.game_date}`; }
+
+    trades.push({ step: i + 1, ...c, stake, profit, equity, ddPct });
+    curve.push({ step: i + 1, date: c.game_date, equity, expEq, outcome: c.outcome });
+  }
+
+  const nBets = trades.length;
+  const decided = wins + losses;
+  const wr = decided > 0 ? (wins / decided) * 100 : null;
+  const avgOdds = nBets > 0 ? sumOdds / nBets : null;
+  const beWr = avgOdds ? 100 / avgOdds : null;
+  const avgEv = nBets > 0 ? sumEv / nBets : null;
+  const roi = totalStaked > 0 ? (netProfit / totalStaked) * 100 : null;
+
+  document.getElementById("btKpiBets").textContent = `${nBets} 場`;
+  document.getElementById("btKpiBetsSub").textContent = `共掃描 ${totalScanned} 場`;
+  const wrEl = document.getElementById("btKpiWr");
+  wrEl.textContent = wr != null ? `${wr.toFixed(1)}%` : "--";
+  wrEl.style.color = (wr != null && beWr != null && wr >= beWr) ? "var(--green)" : (wr != null ? "var(--red)" : "var(--white)");
+  document.getElementById("btKpiWrSub").textContent = `${wins}勝${losses}負${pushes}走${beWr ? `｜兩平${beWr.toFixed(1)}%` : ""}`;
+
+  const evEl = document.getElementById("btKpiEv");
+  evEl.textContent = avgEv != null ? `${avgEv > 0 ? "+" : ""}${avgEv.toFixed(2)}%` : "--";
+  evEl.style.color = (avgEv || 0) > 0 ? "var(--green)" : "var(--white)";
+  document.getElementById("btKpiEvSub").textContent = avgOdds ? `均賠 ${avgOdds.toFixed(2)}` : "--";
+
+  const roiEl = document.getElementById("btKpiRoi");
+  roiEl.textContent = roi != null ? `${roi > 0 ? "+" : ""}${roi.toFixed(2)}%` : "--";
+  roiEl.style.color = (roi || 0) > 0 ? "var(--green)" : ((roi || 0) < 0 ? "var(--red)" : "var(--white)");
+  document.getElementById("btKpiRoiSub").textContent = `損益 ${netProfit >= 0 ? "+" : ""}${Math.round(netProfit)}`;
+
+  const mddEl = document.getElementById("btKpiMdd");
+  mddEl.textContent = `-${maxDdPct.toFixed(1)}%`;
+  mddEl.style.color = maxDdPct >= 20 ? "var(--red)" : (maxDdPct >= 10 ? "var(--amber)" : "var(--green)");
+  document.getElementById("btKpiMddSub").textContent = `-$${Math.round(maxDdAmt)}`;
+
+  const eqEl = document.getElementById("btKpiEq");
+  eqEl.textContent = `$${Math.round(equity).toLocaleString()}`;
+  eqEl.style.color = equity >= initBankroll ? "var(--green)" : "var(--red)";
+  document.getElementById("btKpiEqSub").textContent = `最長連敗 ${maxLoss} 場`;
+
+  renderBacktestSvgChart(curve, initBankroll, equity);
+  renderBacktestAlerts({ nBets, roi, avgEv, beWr, maxDdPct, maxDdAmt, mddRange, maxLoss, curLoss });
+
+  document.getElementById("btTradesTitle").textContent = `歷史賽果與收盤賠率明細（${nBets} 筆）`;
+  document.getElementById("btTradesBody").innerHTML = nBets ? trades.slice().reverse().map(t => {
+    const oTag = t.outcome === "win" ? `<span style="color:var(--green);font-weight:800">✓過</span>` : (t.outcome === "loss" ? `<span style="color:var(--red);font-weight:800">✗倒</span>` : `<span style="color:var(--amber)">—走</span>`);
+    const pCol = t.profit > 0 ? "var(--green)" : (t.profit < 0 ? "var(--red)" : "var(--text-sec)");
+    return `<tr><td>${t.step}</td><td>${t.game_date.slice(5)}</td><td class="left">${t.matchup}</td><td class="left" style="color:var(--yellow)">${t.side_label}</td><td>${t.decimal_odds.toFixed(2)}</td><td>${t.ev_percent > 0 ? "+" : ""}${t.ev_percent.toFixed(1)}%</td><td>${t.actual_home_score}:${t.actual_away_score}</td><td>${oTag}</td><td style="color:${pCol};font-weight:700">${t.profit >= 0 ? "+" : ""}${Math.round(t.profit)}</td><td>$${Math.round(t.equity).toLocaleString()}</td><td>-${t.ddPct.toFixed(1)}%</td></tr>`;
+  }).join("") : `<tr><td colspan="11" style="color:var(--text-muted);padding:16px;">尚無資料，請點右上角「🔄 同步賽果賠率」抓取 ESPN 歷史賽事與收盤賠率。</td></tr>`;
+}
+
+function renderBacktestSvgChart(pts, initial, finalEq) {
+  const wrap = document.getElementById("btChartWrap");
+  if (!wrap) return;
+  if (pts.length < 2) {
+    wrap.innerHTML = `<div class="loading-box" style="padding:20px;">請點擊「🔄 同步賽果賠率」後繪製資金曲線</div>`;
+    return;
+  }
+  const w = 640, h = 210, pl = 56, pr = 14, pt = 18, pb = 24;
+  const pw = w - pl - pr, ph = h - pt - pb, n = pts.length - 1;
+  const vals = pts.flatMap(p => [p.equity, p.expEq]).concat([initial]);
+  let yMin = Math.min(...vals), yMax = Math.max(...vals);
+  const span = Math.max(yMax - yMin, initial * 0.05, 100);
+  yMin -= span * 0.08; yMax += span * 0.08;
+  const sx = s => pl + (s / Math.max(1, n)) * pw;
+  const sy = v => pt + (1 - (v - yMin) / Math.max(1e-6, yMax - yMin)) * ph;
+
+  let grid = "";
+  for (let i = 0; i < 5; i++) {
+    const gv = yMin + (i / 4) * (yMax - yMin), gy = sy(gv);
+    grid += `<line x1="${pl}" y1="${gy.toFixed(1)}" x2="${w - pr}" y2="${gy.toFixed(1)}" stroke="#292929"/>` +
+      `<text x="${pl - 6}" y="${(gy + 3).toFixed(1)}" fill="#9CA3AF" font-size="10" text-anchor="end">$${Math.round(gv).toLocaleString()}</text>`;
+  }
+  const by = sy(initial).toFixed(1);
+  const col = finalEq >= initial ? "#22C55E" : "#EF4444";
+  const expPts = pts.map(p => `${sx(p.step).toFixed(1)},${sy(p.expEq).toFixed(1)}`).join(" ");
+  const actPts = pts.map(p => `${sx(p.step).toFixed(1)},${sy(p.equity).toFixed(1)}`).join(" ");
+  const area = `${sx(0).toFixed(1)},${(pt + ph).toFixed(1)} ${actPts} ${sx(n).toFixed(1)},${(pt + ph).toFixed(1)}`;
+  const fill = finalEq >= initial ? "rgba(34,197,94,0.14)" : "rgba(239,68,68,0.14)";
+  const dots = pts.slice(1).map(p => {
+    const dc = p.outcome === "win" ? "#22C55E" : (p.outcome === "loss" ? "#EF4444" : "#F59E0B");
+    return `<circle cx="${sx(p.step).toFixed(1)}" cy="${sy(p.equity).toFixed(1)}" r="2.8" fill="${dc}"/>`;
+  }).join("");
+
+  wrap.innerHTML = `<svg width="100%" viewBox="0 0 ${w} ${h}" style="background:#141414;border-radius:10px;border:1px solid #333;">
+    ${grid}
+    <line x1="${pl}" y1="${by}" x2="${w - pr}" y2="${by}" stroke="#6B7280" stroke-dasharray="4,4"/>
+    <polyline fill="none" stroke="#60A5FA" stroke-width="1.6" stroke-dasharray="5,3" points="${expPts}"/>
+    <polygon fill="${fill}" points="${area}"/>
+    <polyline fill="none" stroke="${col}" stroke-width="2.4" points="${actPts}"/>
+    ${dots}
+    <text x="${pl}" y="${h - 6}" fill="#9CA3AF" font-size="10">起點 (${pts[1].date})</text>
+    <text x="${w - pr}" y="${h - 6}" fill="#9CA3AF" font-size="10" text-anchor="end">共 ${n} 場 (${pts[n].date})</text>
+  </svg>`;
+}
+
+function renderBacktestAlerts(st) {
+  const box = document.getElementById("btAlerts");
+  if (!box) return;
+  const list = [];
+  if (st.nBets === 0) {
+    list.push({ lvl: "warning", t: "尚無符合條件的歷史回測場次", m: "請點擊上方「🔄 同步賽果賠率」抓取 ESPN 完賽比分與收盤賠率，或放寬 EV%／Edge 門檻。" });
+  } else {
+    if (st.maxDdPct >= 20) list.push({ lvl: "danger", t: `高風險警示：最大回撤 -${st.maxDdPct.toFixed(1)}%（-$${Math.round(st.maxDdAmt)}）`, m: `資金於 ${st.mddRange} 跌幅逾 20%，建議降低單注比例或調高進場門檻。` });
+    else if (st.maxDdPct >= 10) list.push({ lvl: "warning", t: `回撤注意：最大回撤 -${st.maxDdPct.toFixed(1)}%`, m: `區間 ${st.mddRange} 達 10% 以上波動，建議維持單注本金 1%～2%。` });
+    if (st.maxLoss >= 5 || st.curLoss >= 3) list.push({ lvl: "warning", t: `連敗波動警示：最長連敗 ${st.maxLoss} 場（目前 ${st.curLoss} 場）`, m: "連敗為機率常態，切忌加倍凹單。" });
+    if (st.roi != null && st.roi < 0) list.push({ lvl: "danger", t: `負報酬警示：區間總 ROI ${st.roi.toFixed(2)}%`, m: `目前條件實際報酬為負${st.beWr ? `（兩平勝率需 ${st.beWr.toFixed(1)}%）` : ""}，建議拉高 Edge/EV 門檻。` });
+    if (st.nBets >= 10 && st.avgEv != null && st.roi != null && (st.avgEv - st.roi) >= 8) list.push({ lvl: "warning", t: `模型校準落差提醒：理論 EV ${st.avgEv.toFixed(1)}% vs 實際 ROI ${st.roi.toFixed(1)}%`, m: "歷史回測未含臨場傷兵微調，實戰請務必搭配傷兵扣分。" });
+    if (st.nBets < 20) list.push({ lvl: "warning", t: `樣本偏少提醒（僅 ${st.nBets} 場）`, m: "小於 20 場受單場運氣影響大，建議切換「ESPN 近14天」累積樣本。" });
+    if (!list.some(x => x.lvl === "danger") && st.roi != null && st.roi > 0) list.unshift({ lvl: "ok", t: `策略穩健：ROI +${st.roi.toFixed(2)}% ｜ 最大回撤 -${st.maxDdPct.toFixed(1)}%`, m: "歷史回測呈現正報酬且回撤可控，僅供研究參考，不代表未來績效。" });
+  }
+  const sty = {
+    danger: "background:#3b1616;border:1px solid #ef4444;color:#fecaca;",
+    warning: "background:#352912;border:1px solid #f59e0b;color:#fde68a;",
+    ok: "background:#132c1d;border:1px solid #22c55e;color:#bbf7d0;",
+  };
+  box.innerHTML = list.map(a => `<div style="${sty[a.lvl]}border-radius:8px;padding:9px 11px;margin-bottom:6px;font-size:12px;line-height:1.5;"><b>${a.t}</b><br/><span style="color:var(--text-sec)">${a.m}</span></div>`).join("");
 }
 
 bootstrapAppWithLicense();
