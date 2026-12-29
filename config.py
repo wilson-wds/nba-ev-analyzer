@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import sys
 from pathlib import Path
@@ -45,8 +46,9 @@ APP_VERSION = "2.6.0"
 # 模型權重與預設參數（單位：分）
 # ---------------------------------------------------------------------------
 HOME_COURT_ADVANTAGE: float = 2.0        # 一般主場優勢 +2.0 分
-DENVER_ALTITUDE_BONUS: float = 0.8       # 丹佛金塊高海拔主場額外 +0.8 分
-HIGH_ALTITUDE_TEAM_ABBRS: frozenset[str] = frozenset({"DEN"})
+DENVER_ALTITUDE_BONUS: float = 0.8       # 丹佛金塊高海拔主場額外 +0.8 分（5,280 ft）
+UTAH_ALTITUDE_BONUS: float = 0.4         # 猶他爵士鹽湖城高海拔額外 +0.4 分（4,226 ft）
+HIGH_ALTITUDE_TEAM_ABBRS: frozenset[str] = frozenset({"DEN", "UTA"})
 
 B2B_PENALTY_AWAY: float = -2.5           # 客隊背靠背（B2B）疲勞扣分
 B2B_PENALTY_HOME: float = -1.5           # 主隊背靠背（B2B）疲勞扣分
@@ -57,6 +59,136 @@ STREAK_WEIGHT_PER_GAME: float = 0.18     # 連勝／連敗動能加成（上限 
 STREAK_CAP: float = 1.0
 SPLIT_ADVANTAGE_WEIGHT: float = 4.0      # 主客場勝率分化修正權重（上限 ±1.8 分）
 SPLIT_ADVANTAGE_CAP: float = 1.8
+
+# 18 因素擴充模型權重與上限（溫和有界，避免過度擬合）
+LINE_MOVE_WEIGHT: float = 0.25           # 盤口移動順勢係數（開盤→收盤/即時，上限 ±1.0 分）
+LINE_MOVE_CAP: float = 1.0
+ROTATION_PENALTY_PER_OUT: float = -0.35  # 陣容輪替缺口修正（依缺陣／輪替深度，上限 ±1.2 分）
+ROTATION_CAP: float = 1.2
+REFEREE_HOME_CAP: float = 0.6            # 裁判執法主客傾向修正上限（±0.6 分）
+REFEREE_TOTAL_CAP: float = 1.8           # 裁判吹判尺度對大小分影響上限（±1.8 分）
+PACE_MARGIN_CAP: float = 0.6             # 節奏錯位對分差微調上限（±0.6 分）
+FG_PCT_WEIGHT: float = 0.22              # 命中率（FG%）每差 1% 修正分（上限 ±1.0 分）
+FG_PCT_CAP: float = 1.0
+THREE_PT_WEIGHT: float = 0.18            # 三分命中率（3P%）每差 1% 修正分（上限 ±0.9 分）
+THREE_PT_CAP: float = 0.9
+TOV_WEIGHT: float = 0.35                 # 失誤差（客失誤 - 主失誤）每差 1 次修正分（上限 ±1.0 分）
+TOV_CAP: float = 1.0
+REB_WEIGHT: float = 0.20                 # 籃板差（主籃板 - 客籃板）每差 1 個修正分（上限 ±0.9 分）
+REB_CAP: float = 0.9
+FT_PCT_WEIGHT: float = 0.08              # 罰球命中率（FT%）每差 1% 修正分（上限 ±0.6 分）
+FT_PCT_CAP: float = 0.6
+H2H_WEIGHT_PER_WIN: float = 0.30         # 本季交手淨勝場（對戰優勢，上限 ±0.8 分）
+H2H_CAP: float = 0.8
+TRAVEL_LONG_KM: float = 1500.0           # 客隊旅行超過 1,500 km 啟動長途疲勞扣分
+TRAVEL_CAP: float = 1.4                  # 長途旅行＋跨時區疲勞上限（1.4 分）
+
+# NBA 30 隊主場地理座標、海拔（英尺）與美東基準時區差（用於精算旅行距離、跨時區與海拔）
+NBA_ARENAS: dict[str, tuple[float, float, int, int]] = {
+    "ATL": (33.7573, -84.3963, 1050, -5),
+    "BOS": (42.3662, -71.0621, 20, -5),
+    "BKN": (40.6826, -73.9754, 50, -5),
+    "CHA": (35.2251, -80.8392, 750, -5),
+    "CHI": (41.8807, -87.6742, 600, -6),
+    "CLE": (41.4965, -81.6882, 650, -5),
+    "DAL": (32.7905, -96.8103, 430, -6),
+    "DEN": (39.7487, -105.0077, 5280, -7),
+    "DET": (42.3411, -83.0553, 600, -5),
+    "GSW": (37.7680, -122.3877, 15, -8),
+    "HOU": (29.7508, -95.3621, 50, -6),
+    "IND": (39.7639, -86.1555, 715, -5),
+    "LAC": (33.9445, -118.3426, 130, -8),
+    "LAL": (34.0430, -118.2673, 270, -8),
+    "MEM": (35.1382, -90.0505, 260, -6),
+    "MIA": (25.7814, -80.1870, 10, -5),
+    "MIL": (43.0451, -87.9172, 610, -6),
+    "MIN": (44.9795, -93.2761, 830, -6),
+    "NOP": (29.9490, -90.0821, 5, -6),
+    "NYK": (40.7505, -73.9934, 40, -5),
+    "OKC": (35.4634, -97.5151, 1200, -6),
+    "ORL": (28.5392, -81.3839, 95, -5),
+    "PHI": (39.9012, -75.1720, 30, -5),
+    "PHX": (33.4457, -112.0712, 1085, -7),
+    "POR": (45.5316, -122.6668, 50, -8),
+    "SAC": (38.5802, -121.4997, 30, -8),
+    "SAS": (29.4270, -98.4375, 650, -6),
+    "TOR": (43.6435, -79.3791, 250, -5),
+    "UTA": (40.7683, -111.9011, 4226, -7),
+    "WAS": (38.8981, -77.0209, 50, -5),
+}
+
+# NBA 常見資深裁判歷史執法傾向參考（home_bias: 主隊哨傾向分, total_bias: 吹判尺度對總分影響分）
+NBA_REFEREE_TENDENCY: dict[str, tuple[float, float]] = {
+    "scott foster": (0.25, 0.8),
+    "tony brothers": (0.20, 1.1),
+    "marc davis": (0.15, 0.6),
+    "zach zarba": (-0.10, -0.5),
+    "bill kennedy": (0.10, 0.4),
+    "josh tiven": (0.15, 0.5),
+    "james capers": (0.05, -0.4),
+    "david guthrie": (-0.05, -0.3),
+    "ben taylor": (0.18, 0.7),
+    "curtis blair": (0.10, 0.4),
+    "eric dalen": (0.08, 0.3),
+    "ed malloy": (0.12, 0.5),
+    "kevin scott": (-0.08, -0.4),
+    "sean wright": (0.05, 0.3),
+    "courtney kirkland": (0.12, 0.6),
+    "john goble": (-0.05, -0.2),
+    "rodney mott": (0.10, 0.5),
+    "tre maddox": (-0.10, 0.2),
+}
+
+
+def calculate_travel_info(from_abbr: str, to_abbr: str) -> tuple[float, int]:
+    """以 Haversine 球面公式計算兩座 NBA 球場之間的飛行距離（公里）與跨越時區數。"""
+    a = NBA_ARENAS.get(from_abbr.strip().upper())
+    b = NBA_ARENAS.get(to_abbr.strip().upper())
+    if not a or not b or from_abbr.strip().upper() == to_abbr.strip().upper():
+        return 0.0, 0
+    lat1, lon1, _, tz1 = a
+    lat2, lon2, _, tz2 = b
+    r_km = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    h = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    km = 2.0 * r_km * math.asin(min(1.0, math.sqrt(h)))
+    return round(km, 0), abs(tz2 - tz1)
+
+
+def get_altitude_bonus(home_abbr: str, away_abbr: str = "") -> float:
+    """依主客場海拔差計算高海拔主場優勢（丹佛 +0.8、猶他 +0.4；同為高海拔客隊則折半）。"""
+    h = home_abbr.strip().upper()
+    a = away_abbr.strip().upper()
+    if h == "DEN":
+        base = DENVER_ALTITUDE_BONUS
+    elif h == "UTA":
+        base = UTAH_ALTITUDE_BONUS
+    else:
+        return 0.0
+    if a in HIGH_ALTITUDE_TEAM_ABBRS and a != h:
+        return round(base * 0.5, 2)
+    return base
+
+
+def evaluate_referee_crew(officials: list[str] | tuple[str, ...] | None) -> tuple[float, float]:
+    """依執法裁判組姓名回傳 (主隊哨傾向分, 總分尺度傾向分)。"""
+    if not officials:
+        return 0.0, 0.0
+    h_vals: list[float] = []
+    t_vals: list[float] = []
+    for name in officials:
+        key = str(name or "").strip().lower()
+        if key in NBA_REFEREE_TENDENCY:
+            hb, tb = NBA_REFEREE_TENDENCY[key]
+            h_vals.append(hb)
+            t_vals.append(tb)
+    if not h_vals:
+        return 0.0, 0.0
+    h_adj = max(-REFEREE_HOME_CAP, min(REFEREE_HOME_CAP, sum(h_vals)))
+    t_adj = max(-REFEREE_TOTAL_CAP, min(REFEREE_TOTAL_CAP, sum(t_vals)))
+    return round(h_adj, 2), round(t_adj, 2)
 
 # 運彩分析門檻與模型參數
 EDGE_ALERT_THRESHOLD: float = 2.0        # 盤口價值差 > 2.0 分標記為「值得關注」

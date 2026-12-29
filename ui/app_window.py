@@ -2329,6 +2329,9 @@ class NBAAnalyzerApp(ctk.CTk):
         series = detail.get("season_series")
         if series:
             parts.append(f"本季交手：{series}")
+        officials = detail.get("officials") or []
+        if officials:
+            parts.append(f"執法裁判：{', '.join(officials[:3])}")
 
         if parts:
             self.lbl_advanced_stats.configure(text="進階攻防：" + " ｜ ".join(parts))
@@ -2336,6 +2339,18 @@ class NBAAnalyzerApp(ctk.CTk):
             self.lbl_advanced_stats.configure(text="進階攻防數據：已整合於下方「數據情報對比面板」（部分未開賽單場統計待開打後更新）。")
 
         self._render_intel_comparison(game, detail)
+
+        # 將 18 因素進階情報回填至 game['raw'] 並觸發重算（不強制覆寫使用者手動輸入）
+        updated_18f = False
+        if officials and not raw.get("officials"):
+            raw["officials"] = list(officials)
+            updated_18f = True
+        if series and not raw.get("season_series"):
+            raw["season_series"] = str(series)
+            updated_18f = True
+        if isinstance(detail.get("intel"), dict) and not raw.get("intel"):
+            raw["intel"] = detail["intel"]
+            updated_18f = True
 
         # 若該場原先沒有莊家賠率，但 summary.pickcenter 有補充，則自動補入並重算
         summary_books = detail.get("summary_bookmakers") or []
@@ -2347,6 +2362,8 @@ class NBAAnalyzerApp(ctk.CTk):
             if game.get("ref_over_under") is None and first.get("over_under") is not None:
                 game["ref_over_under"] = first["over_under"]
             self._refresh_bookmakers_and_auto_calc(apply_best_book=True)
+        elif updated_18f and not is_soccer:
+            self._refresh_bookmakers_and_auto_calc(apply_best_book=False)
 
     def _render_intel_comparison(self, game: dict[str, Any], detail: dict[str, Any]) -> None:
         """更新「數據情報對比面板（球隊 vs 球隊）」之整季、近 5/10 場與四要素指標。"""
@@ -2850,16 +2867,18 @@ class NBAAnalyzerApp(ctk.CTk):
         else:
             alt_note = f"+海拔{res.altitude_adj:+.1f}" if res.altitude_adj else ""
             conf_line = f"{res.confidence_summary}\n" if res.confidence_summary else ""
+            travel_note = f"旅行{res.travel_adj:+.2f}({res.travel_km:,.0f}km)" if res.travel_km > 0 else "旅行+0.00"
             self.lbl_breakdown.configure(
                 text=(
                     f"{conf_line}"
-                    f"全因子拆解（{res.strength_method}）："
-                    f"實力(主{res.home_strength:+.1f}/客{res.away_strength:+.1f}) ｜ "
-                    f"主客分化{res.split_adj:+.2f} ｜ 連勝動能{res.momentum_adj:+.2f} ｜ "
-                    f"主場{res.home_court_adj:+.1f}{alt_note} ｜ "
-                    f"B2B(主{res.home_b2b_adj:+.1f}/客{res.away_b2b_adj:+.1f}) ｜ "
-                    f"4天3戰{res.fatigue_3in4_adj:+.1f} ｜ 休兵差{res.rest_adj:+.2f} ｜ "
-                    f"傷兵(主{res.home_injury_adj:+.1f}/客{res.away_injury_adj:+.1f})"
+                    f"18因素全模型（{res.strength_method}）："
+                    f"攻防效率(主{res.home_strength:+.1f}/客{res.away_strength:+.1f}) ｜ "
+                    f"主客{res.home_court_adj + res.split_adj:+.2f}{alt_note} ｜ 近10場動能{res.momentum_adj:+.2f} ｜ "
+                    f"B2B(主{res.home_b2b_adj:+.1f}/客{res.away_b2b_adj:+.1f}) ｜ 休兵{res.rest_adj:+.2f} ｜ {travel_note}\n"
+                    f"傷兵(主{res.home_injury_adj:+.1f}/客{res.away_injury_adj:+.1f}) ｜ 輪替{res.rotation_adj:+.2f} ｜ "
+                    f"裁判{res.referee_adj:+.2f}(總{res.referee_total_adj:+.1f}) ｜ 盤口移動{res.line_move_adj:+.2f} ｜ "
+                    f"節奏{res.pace_adj:+.2f} ｜ FG{res.shooting_fg_adj:+.2f}/3P{res.shooting_3p_adj:+.2f}/FT{res.ft_adj:+.2f} ｜ "
+                    f"失誤{res.turnover_adj:+.2f}/籃板{res.rebound_adj:+.2f} ｜ 對戰{res.h2h_adj:+.2f}"
                 )
             )
 

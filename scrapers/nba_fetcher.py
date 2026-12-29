@@ -223,6 +223,7 @@ class NBAFetcher:
                 "team_stats": {},
                 "bpi_home_win_prob": None,
                 "season_series": "",
+                "officials": [],
                 "summary_bookmakers": [],
                 "intel": {"home": {}, "away": {}},
             }
@@ -269,13 +270,20 @@ class NBAFetcher:
             if home_proj is not None:
                 detail["bpi_home_win_prob"] = round(home_proj, 1)
 
-            # 3. 本季對戰紀錄（Season Series）
+            # 3. 本季對戰紀錄（Season Series）與執法裁判組（Officials）
             series_list = data.get("seasonseries") or []
             if isinstance(series_list, list) and series_list:
                 s0 = series_list[0] or {}
-                score = str(s0.get("seriesScore", "")).strip()
                 summary = str(s0.get("summary", "")).strip()
-                detail["season_series"] = score or summary
+                score = str(s0.get("seriesScore", "")).strip()
+                detail["season_series"] = summary or score
+
+            officials_raw = (data.get("gameInfo") or {}).get("officials") or []
+            detail["officials"] = [
+                str(o.get("fullName") or o.get("displayName") or "").strip()
+                for o in officials_raw
+                if isinstance(o, dict) and str(o.get("fullName") or o.get("displayName") or "").strip()
+            ]
 
             # 4. 補充 pickcenter 賠率（若 scoreboard 尚未帶完整賠率）
             pickcenter = data.get("pickcenter") or []
@@ -564,16 +572,16 @@ class NBAFetcher:
             logger.warning("傷病名單抓取失敗，將以空清單降級：%s", exc)
         return by_team
 
-    def _fetch_recent_schedule_safe(self, slate_date: str) -> dict[int, set[str]]:
-        """查詢前 1~7 天出賽球隊集合（key=1..7 天前），用於計算休兵天數、B2B、4 天 3 戰與近 7 天場數。"""
-        days_map: dict[int, set[str]] = {d: set() for d in range(1, 8)}
+    def _fetch_recent_schedule_safe(self, slate_date: str) -> dict[int, dict[str, str]]:
+        """查詢前 1~7 天出賽球隊與比賽場館（key=1..7 天前 -> {team_abbr: venue_home_abbr}），用於休兵、B2B、4天3戰與旅行距離。"""
+        days_map: dict[int, dict[str, str]] = {d: {} for d in range(1, 8)}
         try:
             base_dt = datetime.strptime(slate_date, "%Y-%m-%d")
         except ValueError:
             return days_map
 
-        def _fetch_day(offset: int) -> tuple[int, set[str]]:
-            teams: set[str] = set()
+        def _fetch_day(offset: int) -> tuple[int, dict[str, str]]:
+            team_venues: dict[str, str] = {}
             try:
                 yyyymmdd = (base_dt - timedelta(days=offset)).strftime("%Y%m%d")
                 prev_data = self._get_json(
@@ -583,21 +591,30 @@ class NBAFetcher:
                 if isinstance(prev_data, dict):
                     for ev in prev_data.get("events") or []:
                         comp = (ev.get("competitions") or [{}])[0]
-                        for c in comp.get("competitors") or []:
+                        comps = comp.get("competitors") or []
+                        h_c = next((c for c in comps if c.get("homeAway") == "home"), None)
+                        venue_abbr = ""
+                        if h_c:
+                            ht = h_c.get("team") or {}
+                            _, venue_abbr = config.translate_team_name(
+                                abbr=str(ht.get("abbreviation", "")),
+                                en_name=str(ht.get("displayName", "")),
+                            )
+                        for c in comps:
                             t = c.get("team") or {}
                             _, std_abbr = config.translate_team_name(
                                 abbr=str(t.get("abbreviation", "")),
                                 en_name=str(t.get("displayName", "")),
                             )
                             if std_abbr:
-                                teams.add(std_abbr)
+                                team_venues[std_abbr] = venue_abbr or std_abbr
             except Exception as exc:
                 logger.warning("抓取前 %d 天賽程失敗，略過：%s", offset, exc)
-            return offset, teams
+            return offset, team_venues
 
         with ThreadPoolExecutor(max_workers=7) as pool:
-            for offset, teams in pool.map(_fetch_day, (1, 2, 3, 4, 5, 6, 7)):
-                days_map[offset] = teams
+            for offset, team_venues in pool.map(_fetch_day, (1, 2, 3, 4, 5, 6, 7)):
+                days_map[offset] = team_venues
         return days_map
 
     # ------------------------------------------------------------------
@@ -610,7 +627,7 @@ class NBAFetcher:
         slate_date: str,
         standings_map: dict[str, dict[str, Any]],
         injuries_map: dict[str, list[dict[str, str]]],
-        recent_schedule: dict[int, set[str]],
+        recent_schedule: dict[int, dict[str, str]],
         multi_odds_map: dict[tuple[str, str], list[dict[str, Any]]],
         updated_at: str,
     ) -> dict[str, Any] | None:
@@ -641,9 +658,10 @@ class NBAFetcher:
             )
             status_zh = config.translate_game_status(raw_status, state=game_state)
 
-            # 休兵天數、B2B、4 天 3 戰與近 7 天出賽場數
+            # 休兵天數、B2B、4 天 3 戰、近 7 天出賽場數與客隊前一場場館（精算旅行距離）
             home_rest_days, home_b2b, home_3in4, home_games_7d = _calc_rest_and_fatigue(home_info["abbr"], recent_schedule)
             away_rest_days, away_b2b, away_3in4, away_games_7d = _calc_rest_and_fatigue(away_info["abbr"], recent_schedule)
+            away_prev_venue = _find_prev_venue(away_info["abbr"], recent_schedule)
 
             # 多莊家賠率合併（優先 The Odds API 的 Bet365 / Pinnacle，再接 ESPN 內建 DraftKings）
             espn_books = parse_espn_bookmaker_odds(comp.get("odds"))
@@ -722,6 +740,7 @@ class NBAFetcher:
                     "away_3in4": away_3in4,
                     "home_games_7d": home_games_7d,
                     "away_games_7d": away_games_7d,
+                    "away_prev_venue_abbr": away_prev_venue,
                     "bookmakers": bookmakers,
                     "odds_provider": primary_book.get("bookmaker", ""),
                     "open_spread": primary_book.get("open_spread"),
@@ -931,6 +950,9 @@ class NBAFetcher:
                     "away_3in4": True,
                     "home_games_7d": 2,
                     "away_games_7d": 4,
+                    "away_prev_venue_abbr": "PHX",
+                    "officials": ["Scott Foster", "Tony Brothers", "Bill Kennedy"],
+                    "season_series": "DEN leads series 1-0",
                     "odds_provider": "Bet365 (模擬)",
                     "open_spread": -4.5,
                     "home_spread_odds": 1.91,
@@ -1191,6 +1213,7 @@ class NBAFetcher:
             "team_stats": {},
             "bpi_home_win_prob": chosen["bpi_home_win_prob"],
             "season_series": chosen["season_series"],
+            "officials": ["Scott Foster", "Tony Brothers", "Bill Kennedy"],
             "summary_bookmakers": [],
             "intel": chosen["intel"],
         }
@@ -1230,12 +1253,12 @@ def localize_game_dict(game: dict[str, Any]) -> dict[str, Any]:
 
 def _calc_rest_and_fatigue(
     abbr: str,
-    recent_schedule: dict[int, set[str]],
+    recent_schedule: dict[int, Any],
 ) -> tuple[int, bool, bool, int]:
     """依前 1~7 天出賽紀錄推算 (休兵天數, 是否 B2B, 是否 4 天內第 3 戰, 近 7 天出賽場數)。"""
-    played_1 = abbr in recent_schedule.get(1, set())
-    played_2 = abbr in recent_schedule.get(2, set())
-    played_3 = abbr in recent_schedule.get(3, set())
+    played_1 = abbr in recent_schedule.get(1, {})
+    played_2 = abbr in recent_schedule.get(2, {})
+    played_3 = abbr in recent_schedule.get(3, {})
 
     if played_1:
         rest_days = 0
@@ -1248,8 +1271,17 @@ def _calc_rest_and_fatigue(
 
     games_in_prev_3 = int(played_1) + int(played_2) + int(played_3)
     is_three_in_four = games_in_prev_3 >= 2
-    games_last_7d = sum(1 for d in range(1, 8) if abbr in recent_schedule.get(d, set()))
+    games_last_7d = sum(1 for d in range(1, 8) if abbr in recent_schedule.get(d, {}))
     return rest_days, played_1, is_three_in_four, games_last_7d
+
+
+def _find_prev_venue(abbr: str, recent_schedule: dict[int, Any]) -> str:
+    """回傳球隊最近一場出賽的場館主隊縮寫（用於計算跨城旅行距離），無資料時回傳原主場縮寫。"""
+    for d in range(1, 8):
+        day_data = recent_schedule.get(d)
+        if isinstance(day_data, dict) and abbr in day_data:
+            return str(day_data[abbr] or abbr)
+    return abbr
 
 
 def _build_spread_label_zh(

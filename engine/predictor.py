@@ -1,17 +1,27 @@
-"""NBA 運彩全因子預測與期望值（EV）核心計算引擎。
+"""NBA 運彩 18 因素全因子預測與期望值（EV）核心計算引擎。
 
 純 Python 實作（僅使用標準庫 math、re、dataclasses），零外部數值套件依賴，
 確保 PyInstaller 打包體積精簡且 100% 穩定。
 
-納入影響比賽的核心因子：
-1. 基礎實力：場均淨勝分（DIFF）結合近 10 場狀態；無淨勝分時由戰績勝率加權推估。
-2. 主客場分化：主隊主場戰績與客隊客場戰績相較於總戰績之強弱偏移。
-3. 連勝／連敗動能（Streak）：近期連勝或連敗氣勢微調。
-4. 主場與高海拔優勢：主場 +2.0 分，丹佛金塊高海拔額外 +0.8 分。
-5. 賽程疲勞度：B2B 背靠背（主 -1.5 / 客 -2.5）、4 天內第 3 戰（-1.0）、休兵天數差加成。
-6. 傷兵扣分：手動覆蓋為主（支援正負防呆），並提供傷病清單參考扣分估算。
-7. 雙邊莊家真實賠率與大小分：自動依評估方向套用對應主/客讓分小數賠率與大小分賠率，
-   同步產出讓分盤 EV%、大小分預測總分與 EV%，以及多莊家（Bet365 / Pinnacle / DraftKings）比價排序。
+完整納入 18 項賽前核心影響因素：
+1. 傷兵（手動／自動傷兵扣分與名單風險）
+2. 休息天數（主客隊休兵天數差）
+3. 主客場（主場基準優勢 + 主客場戰績分化）
+4. 裁判（執法裁判組主客哨與大小分吹判尺度）
+5. 盤口移動（開盤 → 即時／收盤讓分異動方向）
+6. 陣容輪替（輪替缺陣深度與板凳厚度修正）
+7. 節奏（兩隊攻防節奏錯位與總分預估）
+8. 命中率（投籃命中率 FG% 差距）
+9. 三分（三分命中率 3P% 差距）
+10. 失誤（場均失誤控制差距）
+11. 籃板（場均籃板掌握差距）
+12. 罰球（罰球命中率 FT% 差距）
+13. 對戰（本季歷史交手淨勝場優勢）
+14. 攻防效率（場均淨勝分 DIFF／得失分差估算）
+15. 近 10 場狀態（近 10 場勝率與連勝連敗動能）
+16. 背靠背（B2B 疲勞與 4 天 3 戰密集賽程）
+17. 旅行距離（Haversine 跨城飛行公里數與跨時區疲勞）
+18. 海拔（丹佛 +0.8／猶他 +0.4 高海拔主場優勢）
 """
 
 from __future__ import annotations
@@ -71,6 +81,26 @@ class PredictionInput:
     market_total: float | None = None     # 盤口大小分（選填）
     home_injury_count: int = 0            # 主隊公開傷兵人數（風險評估用）
     away_injury_count: int = 0            # 客隊公開傷兵人數（風險評估用）
+    # --- 18 因素擴充欄位（全為選填預設，保持 100% 向後相容） ---
+    officials: tuple[str, ...] = ()       # 本場執法裁判姓名清單
+    referee_home_bias: float | None = None   # 手動覆蓋裁判主隊傾向分（選填）
+    referee_total_bias: float | None = None  # 手動覆蓋裁判總分傾向分（選填）
+    home_rotation_out: int = 0            # 主隊輪替主力缺陣人數
+    away_rotation_out: int = 0            # 客隊輪替主力缺陣人數
+    home_pace: float | None = None        # 主隊攻防節奏指標（未填時由 PPG+OPP PPG 推算）
+    away_pace: float | None = None        # 客隊攻防節奏指標
+    home_fg_pct: float | None = None      # 主隊投籃命中率（%）
+    away_fg_pct: float | None = None      # 客隊投籃命中率（%）
+    home_3p_pct: float | None = None      # 主隊三分命中率（%）
+    away_3p_pct: float | None = None      # 客隊三分命中率（%）
+    home_ft_pct: float | None = None      # 主隊罰球命中率（%）
+    away_ft_pct: float | None = None      # 客隊罰球命中率（%）
+    home_reb: float | None = None         # 主隊場均籃板
+    away_reb: float | None = None         # 客隊場均籃板
+    home_tov: float | None = None         # 主隊場均失誤
+    away_tov: float | None = None         # 客隊場均失誤
+    season_series: str = ""               # 本季對戰紀錄字串（如 "DEN leads series 2-1"）
+    away_prev_venue_abbr: str = ""        # 客隊上一場比賽場館縮寫（用於精算旅行距離）
     decimal_odds: float = config.DEFAULT_DECIMAL_ODDS
     home_spread_odds: float | None = None
     away_spread_odds: float | None = None
@@ -141,6 +171,23 @@ class PredictionResult:
     # 多因子綜合可信度評分（正期望值不只看賠率，同步檢核體能／近況／傷兵／盤口走勢）
     confidence_score: int = 70
     confidence_summary: str = ""
+
+    # 18 因素擴充細項輸出（全具預設值，確保足球與通用模型 100% 相容）
+    referee_adj: float = 0.0
+    referee_total_adj: float = 0.0
+    line_move_adj: float = 0.0
+    rotation_adj: float = 0.0
+    pace_adj: float = 0.0
+    shooting_fg_adj: float = 0.0
+    shooting_3p_adj: float = 0.0
+    turnover_adj: float = 0.0
+    rebound_adj: float = 0.0
+    ft_adj: float = 0.0
+    h2h_adj: float = 0.0
+    travel_adj: float = 0.0
+    travel_km: float = 0.0
+    travel_tz_diff: int = 0
+    factor_breakdown: tuple[tuple[str, float, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -320,72 +367,134 @@ def is_denver_home(home_abbr: str) -> bool:
     return home_abbr.strip().upper() in config.HIGH_ALTITUDE_TEAM_ABBRS
 
 
+def _normalize_pct(val: float | None) -> float | None:
+    """將 0~1 小數或 0~100 百分比統一轉為 0~100 百分比尺度。"""
+    if val is None or not math.isfinite(val):
+        return None
+    if 0.0 < val <= 1.0:
+        return val * 100.0
+    return val
+
+
+def parse_h2h_home_diff(season_series: str, home_abbr: str, away_abbr: str) -> int:
+    """解析本季對戰紀錄字串，回傳主隊對客隊的淨勝場差（正=主隊佔優、負=客隊佔優）。"""
+    text = (season_series or "").strip()
+    if not text:
+        return 0
+    low = text.lower()
+    if "tied" in low or "平手" in low:
+        return 0
+
+    m = re.search(r"(\d+)\s*-\s*(\d+)", text)
+    if not m:
+        return 0
+    n1, n2 = int(m.group(1)), int(m.group(2))
+    diff = abs(n1 - n2)
+    if diff == 0:
+        return 0
+
+    # 支援 "home:2-1" / "away:2-1" 格式
+    if low.startswith("home:"):
+        return n1 - n2
+    if low.startswith("away:"):
+        return n2 - n1
+
+    _, h_std = config.translate_team_name(abbr=home_abbr)
+    _, a_std = config.translate_team_name(abbr=away_abbr)
+
+    # 檢查領先方縮寫（例如 "DEN leads series 2-1" 或 "WSH leads 1-0"）
+    lead_m = re.match(r"^\s*([A-Za-z]{2,4})\b", text)
+    if lead_m:
+        _, lead_std = config.translate_team_name(abbr=lead_m.group(1).upper())
+        if lead_std == h_std:
+            return diff
+        if lead_std == a_std:
+            return -diff
+
+    # 檢查繁體中文隊名簡稱
+    h_zh = config.translate_team_name(abbr=h_std, short=True)[0]
+    a_zh = config.translate_team_name(abbr=a_std, short=True)[0]
+    if h_zh and h_zh in text and ("領先" in text or "勝" in text):
+        return diff
+    if a_zh and a_zh in text and ("領先" in text or "勝" in text):
+        return -diff
+    return 0
+
+
+def _clamp(val: float, limit: float) -> float:
+    return max(-limit, min(limit, val))
+
+
 # ---------------------------------------------------------------------------
 # 主分析入口
 # ---------------------------------------------------------------------------
 def evaluate_matchup(inp: PredictionInput) -> PredictionResult:
-    """整合所有賽前影響因子，計算預測分差、總分、Edge、勝率、EV% 與 1/4 凱利建議注碼。"""
+    """整合 18 項賽前影響因素，計算預測分差、總分、Edge、勝率、EV% 與 1/4 凱利建議注碼。"""
     if not math.isfinite(inp.market_spread):
         raise ValueError("盤口讓分必須為有效數值")
 
-    home_abbr = inp.home_abbr.strip().upper() or "HOME"
-    away_abbr = inp.away_abbr.strip().upper() or "AWAY"
+    _, home_abbr = config.translate_team_name(abbr=inp.home_abbr.strip().upper() or "HOME")
+    _, away_abbr = config.translate_team_name(abbr=inp.away_abbr.strip().upper() or "AWAY")
     home_disp = inp.home_label.strip() or config.translate_team_name(abbr=home_abbr, short=True)[0]
     away_disp = inp.away_label.strip() or config.translate_team_name(abbr=away_abbr, short=True)[0]
 
-    # 1. 基礎實力估算
+    # 1. 攻防效率（淨勝分 DIFF 或 PPG - OPP PPG）＋ 近 10 場狀態
+    eff_home_pd = inp.home_point_diff
+    if eff_home_pd is None and inp.home_ppg is not None and inp.home_opp_ppg is not None:
+        eff_home_pd = inp.home_ppg - inp.home_opp_ppg
+    eff_away_pd = inp.away_point_diff
+    if eff_away_pd is None and inp.away_ppg is not None and inp.away_opp_ppg is not None:
+        eff_away_pd = inp.away_ppg - inp.away_opp_ppg
+
     home_bd = estimate_team_strength(
         overall_record=inp.home_record,
         split_record=inp.home_home_record,
         last10_record=inp.home_last10,
-        point_diff=inp.home_point_diff,
+        point_diff=eff_home_pd,
     )
     away_bd = estimate_team_strength(
         overall_record=inp.away_record,
         split_record=inp.away_away_record,
         last10_record=inp.away_last10,
-        point_diff=inp.away_point_diff,
+        point_diff=eff_away_pd,
     )
     strength_method = (
-        "場均淨勝分 + 全因子模型"
+        "場均淨勝分 + 18因素全因子模型"
         if (home_bd.method == "point_diff" and away_bd.method == "point_diff")
-        else "戰績勝率估算 + 全因子模型"
+        else "戰績勝率估算 + 18因素全因子模型"
     )
 
-    # 2. 主客場強弱分化修正（僅在採用 point_diff 時避免重複計算；若主隊主場特別強或客隊客場特別弱則微調）
+    # 2. 主客場強弱分化修正
     split_adj = 0.0
     if (
         home_bd.method == "point_diff"
         and home_bd.overall_win_pct is not None
         and home_bd.split_win_pct is not None
     ):
-        home_split_delta = home_bd.split_win_pct - home_bd.overall_win_pct
-        split_adj += home_split_delta * config.SPLIT_ADVANTAGE_WEIGHT
+        split_adj += (home_bd.split_win_pct - home_bd.overall_win_pct) * config.SPLIT_ADVANTAGE_WEIGHT
     if (
         away_bd.method == "point_diff"
         and away_bd.overall_win_pct is not None
         and away_bd.split_win_pct is not None
     ):
-        away_split_delta = away_bd.split_win_pct - away_bd.overall_win_pct
-        split_adj -= away_split_delta * config.SPLIT_ADVANTAGE_WEIGHT
-    split_adj = max(-config.SPLIT_ADVANTAGE_CAP, min(config.SPLIT_ADVANTAGE_CAP, split_adj))
+        split_adj -= (away_bd.split_win_pct - away_bd.overall_win_pct) * config.SPLIT_ADVANTAGE_WEIGHT
+    split_adj = _clamp(split_adj, config.SPLIT_ADVANTAGE_CAP)
 
-    # 3. 連勝／連敗動能修正
+    # 3. 近 10 場狀態與連勝／連敗動能修正
     home_streak_val = parse_streak_value(inp.home_streak)
     away_streak_val = parse_streak_value(inp.away_streak)
-    momentum_raw = (home_streak_val - away_streak_val) * config.STREAK_WEIGHT_PER_GAME
-    momentum_adj = max(-config.STREAK_CAP, min(config.STREAK_CAP, momentum_raw))
+    momentum_adj = _clamp((home_streak_val - away_streak_val) * config.STREAK_WEIGHT_PER_GAME, config.STREAK_CAP)
 
-    # 4. 主場與丹佛高海拔加成
+    # 4. 主場與高海拔優勢（丹佛 +0.8、猶他 +0.4）
     home_court_adj = config.HOME_COURT_ADVANTAGE
-    high_alt = (
-        inp.is_high_altitude
-        if inp.is_high_altitude is not None
-        else is_denver_home(home_abbr)
-    )
-    altitude_adj = config.DENVER_ALTITUDE_BONUS if high_alt else 0.0
+    if inp.is_high_altitude is True:
+        altitude_adj = config.get_altitude_bonus(home_abbr, away_abbr) or config.DENVER_ALTITUDE_BONUS
+    elif inp.is_high_altitude is False:
+        altitude_adj = 0.0
+    else:
+        altitude_adj = config.get_altitude_bonus(home_abbr, away_abbr)
 
-    # 5. B2B 疲勞、4 天 3 戰與額外休兵天數差
+    # 5. 背靠背（B2B）、4 天 3 戰與休息天數差
     home_b2b_adj = config.B2B_PENALTY_HOME if inp.home_b2b else 0.0
     away_b2b_adj = config.B2B_PENALTY_AWAY if inp.away_b2b else 0.0
 
@@ -393,21 +502,122 @@ def evaluate_matchup(inp: PredictionInput) -> PredictionResult:
     away_3in4_adj = config.THREE_IN_FOUR_PENALTY if inp.away_3in4 else 0.0
     fatigue_3in4_adj = home_3in4_adj - away_3in4_adj
 
-    # 額外休兵天數差（將 0 天視為至少 1 天以避免與 B2B 扣分重複疊加）
     rest_adj = 0.0
     if inp.home_rest_days is not None and inp.away_rest_days is not None:
         h_rest_eff = max(1, min(3, int(inp.home_rest_days)))
         a_rest_eff = max(1, min(3, int(inp.away_rest_days)))
-        rest_adj = max(
-            -config.REST_ADVANTAGE_CAP,
-            min(config.REST_ADVANTAGE_CAP, (h_rest_eff - a_rest_eff) * config.REST_ADVANTAGE_PER_DAY),
-        )
+        rest_adj = _clamp((h_rest_eff - a_rest_eff) * config.REST_ADVANTAGE_PER_DAY, config.REST_ADVANTAGE_CAP)
 
     # 6. 傷兵扣分（防呆：正負皆視為扣分幅度）
     home_injury_adj = -abs(float(inp.home_injury_penalty))
     away_injury_adj = -abs(float(inp.away_injury_penalty))
 
-    # 7. 預測分差（主隊 - 客隊）
+    # 7. 陣容輪替深度修正（有明確輪替缺陣人數時直接計入；無手動傷兵扣分時則以傷兵數溫和代理）
+    rotation_adj = 0.0
+    if inp.home_rotation_out > 0 or inp.away_rotation_out > 0:
+        rotation_adj = _clamp(
+            (inp.home_rotation_out - inp.away_rotation_out) * config.ROTATION_PENALTY_PER_OUT,
+            config.ROTATION_CAP,
+        )
+    elif (
+        (inp.home_injury_count > 0 or inp.away_injury_count > 0)
+        and inp.home_injury_penalty == 0.0
+        and inp.away_injury_penalty == 0.0
+    ):
+        rotation_adj = _clamp(
+            (inp.home_injury_count - inp.away_injury_count) * (config.ROTATION_PENALTY_PER_OUT * 0.5),
+            config.ROTATION_CAP,
+        )
+
+    # 8. 裁判執法傾向（主隊哨分差傾向 + 大小分吹判尺度）
+    ref_home_auto, ref_total_auto = config.evaluate_referee_crew(inp.officials)
+    referee_adj = (
+        _clamp(float(inp.referee_home_bias), config.REFEREE_HOME_CAP)
+        if inp.referee_home_bias is not None and math.isfinite(inp.referee_home_bias)
+        else ref_home_auto
+    )
+    referee_total_adj = (
+        _clamp(float(inp.referee_total_bias), config.REFEREE_TOTAL_CAP)
+        if inp.referee_total_bias is not None and math.isfinite(inp.referee_total_bias)
+        else ref_total_auto
+    )
+
+    # 9. 盤口移動（開盤 → 即時/收盤：market_spread 變小代表市場資金推升主隊）
+    line_move_adj = 0.0
+    line_move_delta = 0.0
+    if inp.open_spread is not None and math.isfinite(inp.open_spread):
+        line_move_delta = inp.open_spread - inp.market_spread
+        line_move_adj = _clamp(line_move_delta * config.LINE_MOVE_WEIGHT, config.LINE_MOVE_CAP)
+
+    # 10. 節奏（Pace）錯位修正（主隊節奏主導權微調，同步影響總分）
+    pace_adj = 0.0
+    eff_home_pace = inp.home_pace
+    eff_away_pace = inp.away_pace
+    if eff_home_pace is None and inp.home_ppg is not None and inp.home_opp_ppg is not None:
+        eff_home_pace = (inp.home_ppg + inp.home_opp_ppg) * 0.44
+    if eff_away_pace is None and inp.away_ppg is not None and inp.away_opp_ppg is not None:
+        eff_away_pace = (inp.away_ppg + inp.away_opp_ppg) * 0.44
+    if eff_home_pace is not None and eff_away_pace is not None:
+        pace_adj = _clamp((eff_home_pace - eff_away_pace) * 0.05, config.PACE_MARGIN_CAP)
+
+    # 11. 投籃命中率（FG%）
+    h_fg = _normalize_pct(inp.home_fg_pct)
+    a_fg = _normalize_pct(inp.away_fg_pct)
+    shooting_fg_adj = (
+        _clamp((h_fg - a_fg) * config.FG_PCT_WEIGHT, config.FG_PCT_CAP)
+        if (h_fg is not None and a_fg is not None)
+        else 0.0
+    )
+
+    # 12. 三分命中率（3P%）
+    h_3p = _normalize_pct(inp.home_3p_pct)
+    a_3p = _normalize_pct(inp.away_3p_pct)
+    shooting_3p_adj = (
+        _clamp((h_3p - a_3p) * config.THREE_PT_WEIGHT, config.THREE_PT_CAP)
+        if (h_3p is not None and a_3p is not None)
+        else 0.0
+    )
+
+    # 13. 失誤控制（TOV：客隊失誤越多對主隊越有利）
+    turnover_adj = (
+        _clamp((inp.away_tov - inp.home_tov) * config.TOV_WEIGHT, config.TOV_CAP)
+        if (inp.home_tov is not None and inp.away_tov is not None)
+        else 0.0
+    )
+
+    # 14. 籃板掌握（REB）
+    rebound_adj = (
+        _clamp((inp.home_reb - inp.away_reb) * config.REB_WEIGHT, config.REB_CAP)
+        if (inp.home_reb is not None and inp.away_reb is not None)
+        else 0.0
+    )
+
+    # 15. 罰球命中率（FT%）
+    h_ft = _normalize_pct(inp.home_ft_pct)
+    a_ft = _normalize_pct(inp.away_ft_pct)
+    ft_adj = (
+        _clamp((h_ft - a_ft) * config.FT_PCT_WEIGHT, config.FT_PCT_CAP)
+        if (h_ft is not None and a_ft is not None)
+        else 0.0
+    )
+
+    # 16. 本季對戰紀錄（H2H）
+    h2h_diff = parse_h2h_home_diff(inp.season_series, home_abbr, away_abbr)
+    h2h_adj = _clamp(h2h_diff * config.H2H_WEIGHT_PER_WIN, config.H2H_CAP)
+
+    # 17. 客隊旅行距離與跨時區疲勞（Haversine 球面距離；長途或跨 >=2 時區啟動，B2B 加重）
+    origin_abbr = (inp.away_prev_venue_abbr or away_abbr).strip().upper()
+    travel_km, travel_tz_diff = config.calculate_travel_info(origin_abbr, home_abbr)
+    travel_adj = 0.0
+    if travel_km >= config.TRAVEL_LONG_KM or travel_tz_diff >= 2:
+        dist_pen = max(0.0, (travel_km - 1000.0) / 2500.0) * 0.65
+        tz_pen = travel_tz_diff * 0.22
+        raw_travel = dist_pen + tz_pen
+        if inp.away_b2b:
+            raw_travel *= 1.35
+        travel_adj = min(config.TRAVEL_CAP, round(raw_travel, 3))
+
+    # 18. 預測分差（主隊 - 客隊，完整匯總 18 項影響因素）
     home_effective = (
         home_bd.rating
         + home_court_adj
@@ -422,8 +632,49 @@ def evaluate_matchup(inp: PredictionInput) -> PredictionResult:
         + away_3in4_adj
         + away_injury_adj
     )
-    predicted_margin = (home_effective - away_effective) + split_adj + momentum_adj + rest_adj
+    predicted_margin = (
+        (home_effective - away_effective)
+        + split_adj
+        + momentum_adj
+        + rest_adj
+        + referee_adj
+        + line_move_adj
+        + rotation_adj
+        + pace_adj
+        + shooting_fg_adj
+        + shooting_3p_adj
+        + turnover_adj
+        + rebound_adj
+        + ft_adj
+        + h2h_adj
+        + travel_adj
+    )
     predicted_spread = -predicted_margin
+
+    # 整理 18 因素完整清單（名稱、對主隊分差影響值、白話說明）
+    l10_note = f"主{inp.home_last10 or '-'} vs 客{inp.away_last10 or '-'}"
+    if inp.home_streak or inp.away_streak:
+        l10_note += f" (氣勢 主{inp.home_streak or '-'}/客{inp.away_streak or '-'})"
+    factor_breakdown: tuple[tuple[str, float, str], ...] = (
+        ("傷兵", round(home_injury_adj - away_injury_adj, 2), f"主{home_injury_adj:+.1f} / 客{away_injury_adj:+.1f}"),
+        ("休息天數", round(rest_adj, 2), f"主{inp.home_rest_days if inp.home_rest_days is not None else '-'}天 / 客{inp.away_rest_days if inp.away_rest_days is not None else '-'}天"),
+        ("主客場", round(home_court_adj + split_adj, 2), f"基準+{home_court_adj:.1f} 分化{split_adj:+.2f}"),
+        ("裁判", round(referee_adj, 2), (", ".join(inp.officials[:3]) if inp.officials else "未公布") + (f" (總分{referee_total_adj:+.1f})" if referee_total_adj else "")),
+        ("盤口移動", round(line_move_adj, 2), f"開盤{inp.open_spread:+.1f}→{inp.market_spread:+.1f}" if inp.open_spread is not None else "無開盤資料"),
+        ("陣容輪替", round(rotation_adj, 2), f"輪替缺陣 主{inp.home_rotation_out or inp.home_injury_count} / 客{inp.away_rotation_out or inp.away_injury_count}"),
+        ("節奏", round(pace_adj, 2), f"主{eff_home_pace:.1f} / 客{eff_away_pace:.1f}" if (eff_home_pace and eff_away_pace) else "無節奏數據"),
+        ("命中率(FG%)", round(shooting_fg_adj, 2), f"主{h_fg:.1f}% / 客{a_fg:.1f}%" if (h_fg is not None and a_fg is not None) else "未載入"),
+        ("三分(3P%)", round(shooting_3p_adj, 2), f"主{h_3p:.1f}% / 客{a_3p:.1f}%" if (h_3p is not None and a_3p is not None) else "未載入"),
+        ("失誤(TOV)", round(turnover_adj, 2), f"主{inp.home_tov:.1f} / 客{inp.away_tov:.1f}" if (inp.home_tov is not None and inp.away_tov is not None) else "未載入"),
+        ("籃板(REB)", round(rebound_adj, 2), f"主{inp.home_reb:.1f} / 客{inp.away_reb:.1f}" if (inp.home_reb is not None and inp.away_reb is not None) else "未載入"),
+        ("罰球(FT%)", round(ft_adj, 2), f"主{h_ft:.1f}% / 客{a_ft:.1f}%" if (h_ft is not None and a_ft is not None) else "未載入"),
+        ("對戰(H2H)", round(h2h_adj, 2), inp.season_series or "本季無交手紀錄"),
+        ("攻防效率", round(home_bd.rating - away_bd.rating, 2), f"主{home_bd.rating:+.1f} vs 客{away_bd.rating:+.1f}"),
+        ("近10場狀態", round(momentum_adj, 2), l10_note),
+        ("背靠背", round((home_b2b_adj - away_b2b_adj) + fatigue_3in4_adj, 2), f"主{'B2B' if inp.home_b2b else '無'} / 客{'B2B' if inp.away_b2b else '無'}"),
+        ("旅行距離", round(travel_adj, 2), f"客隊飛行 {travel_km:,.0f}km / 跨{travel_tz_diff}時區" if travel_km > 0 else "同城／無長途"),
+        ("海拔", round(altitude_adj, 2), f"{home_abbr}高海拔主場 +{altitude_adj:.1f}" if altitude_adj > 0 else "一般海拔"),
+    )
 
     # 8. 盤口價值差（Edge）與自動套用對應方向莊家賠率
     home_edge = predicted_margin + inp.market_spread
@@ -494,7 +745,7 @@ def evaluate_matchup(inp: PredictionInput) -> PredictionResult:
     )
     confidence_summary = f"多因子可信度 {conf_score}/100（{'｜'.join(conf_reasons)}）"
 
-    # 10. 預測總分與大小分 EV%（若有場均得失分）
+    # 10. 預測總分與大小分 EV%（若有場均得失分，納入裁判吹判尺度與節奏修正）
     (
         predicted_total,
         total_edge,
@@ -506,6 +757,7 @@ def evaluate_matchup(inp: PredictionInput) -> PredictionResult:
         inp=inp,
         home_injury_adj=home_injury_adj,
         away_injury_adj=away_injury_adj,
+        referee_total_adj=referee_total_adj,
     )
 
     return PredictionResult(
@@ -548,6 +800,21 @@ def evaluate_matchup(inp: PredictionInput) -> PredictionResult:
         total_kelly_pct=total_kelly_pct,
         confidence_score=conf_score,
         confidence_summary=confidence_summary,
+        referee_adj=round(referee_adj, 2),
+        referee_total_adj=round(referee_total_adj, 2),
+        line_move_adj=round(line_move_adj, 2),
+        rotation_adj=round(rotation_adj, 2),
+        pace_adj=round(pace_adj, 2),
+        shooting_fg_adj=round(shooting_fg_adj, 2),
+        shooting_3p_adj=round(shooting_3p_adj, 2),
+        turnover_adj=round(turnover_adj, 2),
+        rebound_adj=round(rebound_adj, 2),
+        ft_adj=round(ft_adj, 2),
+        h2h_adj=round(h2h_adj, 2),
+        travel_adj=round(travel_adj, 2),
+        travel_km=round(travel_km, 0),
+        travel_tz_diff=int(travel_tz_diff),
+        factor_breakdown=factor_breakdown,
     )
 
 
@@ -617,6 +884,23 @@ def evaluate_from_game_dict(
 
     fallback_odds = decimal_odds if decimal_odds is not None else config.DEFAULT_DECIMAL_ODDS
 
+    intel = raw.get("intel") if isinstance(raw.get("intel"), dict) else {}
+    h_intel = intel.get("home") if isinstance(intel.get("home"), dict) else {}
+    a_intel = intel.get("away") if isinstance(intel.get("away"), dict) else {}
+    raw_officials = raw.get("officials") or ()
+    officials_tuple = tuple(str(x) for x in raw_officials if str(x).strip()) if isinstance(raw_officials, (list, tuple)) else ()
+
+    # 統計輪替缺陣人數（Out / 缺陣 / Doubtful / 不太可能出賽）
+    def _count_rot_out(side_name: str) -> int:
+        cnt = 0
+        for x in (game.get("injuries") or []):
+            if str(x.get("side", "")).lower() != side_name:
+                continue
+            st = str(x.get("status_en") or x.get("status") or "").lower()
+            if any(k in st for k in ("out", "doubtful", "缺陣", "不太可能")):
+                cnt += 1
+        return cnt
+
     return evaluate_matchup(
         PredictionInput(
             home_abbr=str(game.get("home_abbr", "")),
@@ -650,6 +934,25 @@ def evaluate_from_game_dict(
             market_total=market_total,
             home_injury_count=sum(1 for x in (game.get("injuries") or []) if str(x.get("side", "")).lower() == "home"),
             away_injury_count=sum(1 for x in (game.get("injuries") or []) if str(x.get("side", "")).lower() == "away"),
+            officials=officials_tuple,
+            referee_home_bias=_optional_float(raw.get("referee_home_bias")),
+            referee_total_bias=_optional_float(raw.get("referee_total_bias")),
+            home_rotation_out=_optional_int(raw.get("home_rotation_out")) or _count_rot_out("home"),
+            away_rotation_out=_optional_int(raw.get("away_rotation_out")) or _count_rot_out("away"),
+            home_pace=_optional_float(raw.get("home_pace")) or _optional_float(h_intel.get("pace_est")),
+            away_pace=_optional_float(raw.get("away_pace")) or _optional_float(a_intel.get("pace_est")),
+            home_fg_pct=_optional_float(raw.get("home_fg_pct")) or _optional_float(h_intel.get("fg_pct")),
+            away_fg_pct=_optional_float(raw.get("away_fg_pct")) or _optional_float(a_intel.get("fg_pct")),
+            home_3p_pct=_optional_float(raw.get("home_3p_pct")) or _optional_float(h_intel.get("three_pct")),
+            away_3p_pct=_optional_float(raw.get("away_3p_pct")) or _optional_float(a_intel.get("three_pct")),
+            home_ft_pct=_optional_float(raw.get("home_ft_pct")) or _optional_float(h_intel.get("ft_pct")),
+            away_ft_pct=_optional_float(raw.get("away_ft_pct")) or _optional_float(a_intel.get("ft_pct")),
+            home_reb=_optional_float(raw.get("home_reb")) or _optional_float(h_intel.get("avg_reb")),
+            away_reb=_optional_float(raw.get("away_reb")) or _optional_float(a_intel.get("avg_reb")),
+            home_tov=_optional_float(raw.get("home_tov")) or _optional_float(h_intel.get("avg_tov")),
+            away_tov=_optional_float(raw.get("away_tov")) or _optional_float(a_intel.get("avg_tov")),
+            season_series=str(raw.get("season_series") or ""),
+            away_prev_venue_abbr=str(raw.get("away_prev_venue_abbr") or ""),
             decimal_odds=fallback_odds,
             home_spread_odds=eff_home_odds,
             away_spread_odds=eff_away_odds,
@@ -757,6 +1060,7 @@ def _evaluate_total(
     inp: PredictionInput,
     home_injury_adj: float,
     away_injury_adj: float,
+    referee_total_adj: float = 0.0,
 ) -> tuple[float | None, float | None, str, float | None, float | None, float | None]:
     if (
         inp.home_ppg is None
@@ -779,9 +1083,9 @@ def _evaluate_total(
     if inp.away_3in4:
         fatigue_pace_adj -= 0.8
 
-    # 傷兵扣分部分影響進攻火力
+    # 傷兵扣分部分影響進攻火力 + 裁判尺度總分修正
     injury_total_adj = (home_injury_adj + away_injury_adj) * 0.45
-    pred_total = round(home_exp + away_exp + fatigue_pace_adj + injury_total_adj, 1)
+    pred_total = round(home_exp + away_exp + fatigue_pace_adj + injury_total_adj + referee_total_adj, 1)
 
     if inp.market_total is None or not math.isfinite(inp.market_total):
         return pred_total, None, "", None, None, None
@@ -1580,8 +1884,24 @@ def format_betting_copy_text(game: dict[str, Any], res: PredictionResult) -> str
             f"▶ 大小分統計參考：{res.total_side_label}（估算總分 {res.predicted_total:.1f} vs 基準線 {res.market_total:.1f}｜統計 EV {res.total_ev_percent:+.2f}%）"
         )
     alt_note = f"+海拔{res.altitude_adj:+.1f}" if res.altitude_adj else ""
+    extra_bits: list[str] = []
+    if res.referee_adj or res.referee_total_adj:
+        extra_bits.append(f"裁判{res.referee_adj:+.2f}")
+    if res.line_move_adj:
+        extra_bits.append(f"盤口移動{res.line_move_adj:+.2f}")
+    if res.rotation_adj:
+        extra_bits.append(f"輪替{res.rotation_adj:+.2f}")
+    if res.travel_adj:
+        extra_bits.append(f"旅行{res.travel_adj:+.2f}({res.travel_km:,.0f}km)")
+    if res.shooting_fg_adj or res.shooting_3p_adj or res.ft_adj:
+        extra_bits.append(f"投籃(FG{res.shooting_fg_adj:+.2f}/3P{res.shooting_3p_adj:+.2f}/FT{res.ft_adj:+.2f})")
+    if res.turnover_adj or res.rebound_adj:
+        extra_bits.append(f"失誤籃板(TOV{res.turnover_adj:+.2f}/REB{res.rebound_adj:+.2f})")
+    if res.h2h_adj:
+        extra_bits.append(f"對戰{res.h2h_adj:+.2f}")
+    extra_str = ("｜" + "｜".join(extra_bits)) if extra_bits else ""
     lines.append(
-        f"▶ 客觀因子拆解：實力(主{res.home_strength:+.1f}/客{res.away_strength:+.1f})｜主客分化{res.split_adj:+.2f}｜動能{res.momentum_adj:+.2f}｜主場{res.home_court_adj:+.1f}{alt_note}｜B2B(主{res.home_b2b_adj:+.1f}/客{res.away_b2b_adj:+.1f})｜傷兵(主{res.home_injury_adj:+.1f}/客{res.away_injury_adj:+.1f})"
+        f"▶ 18 因素拆解：攻防效率(主{res.home_strength:+.1f}/客{res.away_strength:+.1f})｜主客{res.home_court_adj+res.split_adj:+.2f}{alt_note}｜休息{res.rest_adj:+.2f}｜B2B(主{res.home_b2b_adj:+.1f}/客{res.away_b2b_adj:+.1f})｜傷兵(主{res.home_injury_adj:+.1f}/客{res.away_injury_adj:+.1f}){extra_str}"
     )
     lines.append("※ 以上為客觀數據指標與歷史統計參考，僅供賽事研究。")
     return "\n".join(lines)

@@ -7,6 +7,7 @@
 const CFG = {
   HOME_COURT: 2.0,
   DENVER_ALT: 0.8,
+  UTAH_ALT: 0.4,
   B2B_HOME: -1.5,
   B2B_AWAY: -2.5,
   THREE_IN_FOUR: -1.0,
@@ -16,6 +17,18 @@ const CFG = {
   STREAK_CAP: 1.0,
   SPLIT_WEIGHT: 4.0,
   SPLIT_CAP: 1.8,
+  // 18 因素擴充模型權重與上限（與 Python config.py 100% 同步）
+  LINE_MOVE_WEIGHT: 0.25, LINE_MOVE_CAP: 1.0,
+  ROTATION_PER_OUT: -0.35, ROTATION_CAP: 1.2,
+  REF_HOME_CAP: 0.6, REF_TOTAL_CAP: 1.8,
+  PACE_CAP: 0.6,
+  FG_WEIGHT: 0.22, FG_CAP: 1.0,
+  THREE_WEIGHT: 0.18, THREE_CAP: 0.9,
+  TOV_WEIGHT: 0.35, TOV_CAP: 1.0,
+  REB_WEIGHT: 0.20, REB_CAP: 0.9,
+  FT_WEIGHT: 0.08, FT_CAP: 0.6,
+  H2H_PER_WIN: 0.30, H2H_CAP: 0.8,
+  TRAVEL_LONG_KM: 1500, TRAVEL_CAP: 1.4,
   EDGE_ALERT: 2.0,
   KELLY_FRACTION: 0.25,
   LOGISTIC_SCALE: 8.5,
@@ -554,6 +567,72 @@ function estimateInjurySuggestion(injuries = []) {
   return { home: Number(Math.min(h, 8).toFixed(1)), away: Number(Math.min(a, 8).toFixed(1)) };
 }
 
+const NBA_ARENAS = {
+  ATL:[33.7573,-84.3963,1050,-5], BOS:[42.3662,-71.0621,20,-5], BKN:[40.6826,-73.9754,50,-5],
+  CHA:[35.2251,-80.8392,750,-5], CHI:[41.8807,-87.6742,600,-6], CLE:[41.4965,-81.6882,650,-5],
+  DAL:[32.7905,-96.8103,430,-6], DEN:[39.7487,-105.0077,5280,-7], DET:[42.3411,-83.0553,600,-5],
+  GSW:[37.7680,-122.3877,15,-8], HOU:[29.7508,-95.3621,50,-6], IND:[39.7639,-86.1555,715,-5],
+  LAC:[33.9445,-118.3426,130,-8], LAL:[34.0430,-118.2673,270,-8], MEM:[35.1382,-90.0505,260,-6],
+  MIA:[25.7814,-80.1870,10,-5], MIL:[43.0451,-87.9172,610,-6], MIN:[44.9795,-93.2761,830,-6],
+  NOP:[29.9490,-90.0821,5,-6], NYK:[40.7505,-73.9934,40,-5], OKC:[35.4634,-97.5151,1200,-6],
+  ORL:[28.5392,-81.3839,95,-5], PHI:[39.9012,-75.1720,30,-5], PHX:[33.4457,-112.0712,1085,-7],
+  POR:[45.5316,-122.6668,50,-8], SAC:[38.5802,-121.4997,30,-8], SAS:[29.4270,-98.4375,650,-6],
+  TOR:[43.6435,-79.3791,250,-5], UTA:[40.7683,-111.9011,4226,-7], WAS:[38.8981,-77.0209,50,-5],
+};
+const NBA_REF_TENDENCY = {
+  "scott foster":[0.25,0.8], "tony brothers":[0.20,1.1], "marc davis":[0.15,0.6],
+  "zach zarba":[-0.10,-0.5], "bill kennedy":[0.10,0.4], "josh tiven":[0.15,0.5],
+  "james capers":[0.05,-0.4], "david guthrie":[-0.05,-0.3], "ben taylor":[0.18,0.7],
+  "curtis blair":[0.10,0.4], "eric dalen":[0.08,0.3], "ed malloy":[0.12,0.5],
+  "kevin scott":[-0.08,-0.4], "sean wright":[0.05,0.3], "courtney kirkland":[0.12,0.6],
+  "john goble":[-0.05,-0.2], "rodney mott":[0.10,0.5], "tre maddox":[-0.10,0.2],
+};
+function clamp18(v, lim) { return Math.max(-lim, Math.min(lim, v)); }
+function normPct18(v) {
+  if (v === null || v === undefined || v === "" || !Number.isFinite(Number(v))) return null;
+  const n = Number(v);
+  return (n > 0 && n <= 1) ? n * 100 : n;
+}
+function calcTravelInfo18(fromAbbr, toAbbr) {
+  const f = String(fromAbbr || "").trim().toUpperCase(), t = String(toAbbr || "").trim().toUpperCase();
+  const a = NBA_ARENAS[f], b = NBA_ARENAS[t];
+  if (!a || !b || f === t) return { km: 0, tz: 0 };
+  const rad = d => d * Math.PI / 180;
+  const dp = rad(b[0] - a[0]), dl = rad(b[1] - a[1]);
+  const h = Math.sin(dp / 2) ** 2 + Math.cos(rad(a[0])) * Math.cos(rad(b[0])) * Math.sin(dl / 2) ** 2;
+  return { km: Math.round(2 * 6371 * Math.asin(Math.min(1, Math.sqrt(h)))), tz: Math.abs(b[3] - a[3]) };
+}
+function getAltitudeBonus18(homeAbbr, awayAbbr) {
+  const h = String(homeAbbr || "").trim().toUpperCase(), a = String(awayAbbr || "").trim().toUpperCase();
+  const base = h === "DEN" ? CFG.DENVER_ALT : (h === "UTA" ? CFG.UTAH_ALT : 0);
+  if (!base) return 0;
+  return ((a === "DEN" || a === "UTA") && a !== h) ? Number((base * 0.5).toFixed(2)) : base;
+}
+function evalRefereeCrew18(officials = []) {
+  let hs = 0, ts = 0, cnt = 0;
+  for (const name of (officials || [])) {
+    const hit = NBA_REF_TENDENCY[String(name || "").trim().toLowerCase()];
+    if (hit) { hs += hit[0]; ts += hit[1]; cnt++; }
+  }
+  if (!cnt) return { home: 0, total: 0 };
+  return { home: Number(clamp18(hs, CFG.REF_HOME_CAP).toFixed(2)), total: Number(clamp18(ts, CFG.REF_TOTAL_CAP).toFixed(2)) };
+}
+function parseH2hDiff18(series, homeAbbr, awayAbbr) {
+  const txt = String(series || "").trim();
+  if (!txt || /tied|平手/i.test(txt)) return 0;
+  const m = txt.match(/(\d+)\s*-\s*(\d+)/);
+  if (!m) return 0;
+  const diff = Math.abs(parseInt(m[1], 10) - parseInt(m[2], 10));
+  if (!diff) return 0;
+  const lm = txt.match(/^\s*([A-Za-z]{2,4})\b/);
+  if (lm) {
+    const lead = translateTeam(lm[1].toUpperCase(), "").abbr;
+    if (lead === homeAbbr) return diff;
+    if (lead === awayAbbr) return -diff;
+  }
+  return 0;
+}
+
 function evaluateGame(game, opts) {
   const raw = game.raw || {};
   const sport = String(game.sport || raw.sport || "nba").toLowerCase();
@@ -564,19 +643,23 @@ function evaluateGame(game, opts) {
   }
   const homeShort = raw.home_short || game.home_team;
   const awayShort = raw.away_short || game.away_team;
+  const homeAbbr = translateTeam(game.home_abbr, game.home_team).abbr;
+  const awayAbbr = translateTeam(game.away_abbr, game.away_team).abbr;
 
-  const hBd = estimateStrength(game.home_record, game.home_home_record, game.home_last10, raw.home_point_diff);
-  const aBd = estimateStrength(game.away_record, game.away_away_record, game.away_last10, raw.away_point_diff);
-  const methodLabel = (hBd.method === "point_diff" && aBd.method === "point_diff") ? "場均淨勝分 + 全因子模型" : "戰績勝率估算 + 全因子模型";
+  const hPd = raw.home_point_diff ?? (raw.home_ppg != null && raw.home_opp_ppg != null ? raw.home_ppg - raw.home_opp_ppg : null);
+  const aPd = raw.away_point_diff ?? (raw.away_ppg != null && raw.away_opp_ppg != null ? raw.away_ppg - raw.away_opp_ppg : null);
+  const hBd = estimateStrength(game.home_record, game.home_home_record, game.home_last10, hPd);
+  const aBd = estimateStrength(game.away_record, game.away_away_record, game.away_last10, aPd);
+  const methodLabel = (hBd.method === "point_diff" && aBd.method === "point_diff") ? "場均淨勝分 + 18因素全模型" : "戰績勝率估算 + 18因素全模型";
 
   let splitAdj = 0;
   if (hBd.method === "point_diff" && hBd.oPct !== null && hBd.sPct !== null) splitAdj += (hBd.sPct - hBd.oPct) * CFG.SPLIT_WEIGHT;
   if (aBd.method === "point_diff" && aBd.oPct !== null && aBd.sPct !== null) splitAdj -= (aBd.sPct - aBd.oPct) * CFG.SPLIT_WEIGHT;
-  splitAdj = Math.max(-CFG.SPLIT_CAP, Math.min(CFG.SPLIT_CAP, splitAdj));
+  splitAdj = clamp18(splitAdj, CFG.SPLIT_CAP);
 
-  const momentumAdj = Math.max(-CFG.STREAK_CAP, Math.min(CFG.STREAK_CAP, (parseStreak(raw.home_streak) - parseStreak(raw.away_streak)) * CFG.STREAK_PER_GAME));
+  const momentumAdj = clamp18((parseStreak(raw.home_streak) - parseStreak(raw.away_streak)) * CFG.STREAK_PER_GAME, CFG.STREAK_CAP);
   const homeCourt = CFG.HOME_COURT;
-  const altAdj = game.home_abbr === "DEN" ? CFG.DENVER_ALT : 0;
+  const altAdj = getAltitudeBonus18(homeAbbr, awayAbbr);
 
   const hB2b = opts.home_b2b ? CFG.B2B_HOME : 0;
   const aB2b = opts.away_b2b ? CFG.B2B_AWAY : 0;
@@ -585,19 +668,51 @@ function evaluateGame(game, opts) {
   const fatigue3in4 = h3in4 - a3in4;
 
   let restAdj = 0;
-  if (raw.home_rest_days !== undefined && raw.away_rest_days !== undefined) {
+  if (raw.home_rest_days !== undefined && raw.home_rest_days !== null && raw.away_rest_days !== undefined && raw.away_rest_days !== null) {
     const hEff = Math.max(1, Math.min(3, Number(raw.home_rest_days)));
     const aEff = Math.max(1, Math.min(3, Number(raw.away_rest_days)));
-    restAdj = Math.max(-CFG.REST_CAP, Math.min(CFG.REST_CAP, (hEff - aEff) * CFG.REST_PER_DAY));
+    restAdj = clamp18((hEff - aEff) * CFG.REST_PER_DAY, CFG.REST_CAP);
   }
 
   const hInj = -Math.abs(Number(opts.home_injury_penalty || 0));
   const aInj = -Math.abs(Number(opts.away_injury_penalty || 0));
 
-  const predictedMargin = (hBd.rating + homeCourt + altAdj + hB2b + h3in4 + hInj)
-    - (aBd.rating + aB2b + a3in4 + aInj) + splitAdj + momentumAdj + restAdj;
-  const predictedSpread = -predictedMargin;
+  // 18 因素擴充項：陣容輪替、裁判、盤口移動、節奏、FG%、3P%、TOV、REB、FT%、H2H、旅行距離
+  const hRot = Number(raw.home_rotation_out || 0), aRot = Number(raw.away_rotation_out || 0);
+  let rotAdj = 0;
+  if (hRot > 0 || aRot > 0) rotAdj = clamp18((hRot - aRot) * CFG.ROTATION_PER_OUT, CFG.ROTATION_CAP);
+  const refEval = evalRefereeCrew18(raw.officials || []);
+  const refereeAdj = refEval.home, refereeTotalAdj = refEval.total;
   const spread = Number(opts.market_spread);
+  let lineMoveAdj = 0;
+  if (raw.open_spread != null && Number.isFinite(Number(raw.open_spread))) {
+    lineMoveAdj = clamp18((Number(raw.open_spread) - spread) * CFG.LINE_MOVE_WEIGHT, CFG.LINE_MOVE_CAP);
+  }
+  const hPace = raw.home_pace ?? (raw.home_ppg != null && raw.home_opp_ppg != null ? (raw.home_ppg + raw.home_opp_ppg) * 0.44 : null);
+  const aPace = raw.away_pace ?? (raw.away_ppg != null && raw.away_opp_ppg != null ? (raw.away_ppg + raw.away_opp_ppg) * 0.44 : null);
+  const paceMarginAdj = (hPace != null && aPace != null) ? clamp18((hPace - aPace) * 0.05, CFG.PACE_CAP) : 0;
+  const hFg = normPct18(raw.home_fg_pct), aFg = normPct18(raw.away_fg_pct);
+  const fgAdj = (hFg != null && aFg != null) ? clamp18((hFg - aFg) * CFG.FG_WEIGHT, CFG.FG_CAP) : 0;
+  const h3p = normPct18(raw.home_3p_pct), a3p = normPct18(raw.away_3p_pct);
+  const threeAdj = (h3p != null && a3p != null) ? clamp18((h3p - a3p) * CFG.THREE_WEIGHT, CFG.THREE_CAP) : 0;
+  const tovAdj = (raw.home_tov != null && raw.away_tov != null) ? clamp18((Number(raw.away_tov) - Number(raw.home_tov)) * CFG.TOV_WEIGHT, CFG.TOV_CAP) : 0;
+  const rebAdj = (raw.home_reb != null && raw.away_reb != null) ? clamp18((Number(raw.home_reb) - Number(raw.away_reb)) * CFG.REB_WEIGHT, CFG.REB_CAP) : 0;
+  const hFt = normPct18(raw.home_ft_pct), aFt = normPct18(raw.away_ft_pct);
+  const ftAdj = (hFt != null && aFt != null) ? clamp18((hFt - aFt) * CFG.FT_WEIGHT, CFG.FT_CAP) : 0;
+  const h2hAdj = clamp18(parseH2hDiff18(raw.season_series, homeAbbr, awayAbbr) * CFG.H2H_PER_WIN, CFG.H2H_CAP);
+  const travel = calcTravelInfo18(raw.away_prev_venue_abbr || awayAbbr, homeAbbr);
+  let travelAdj = 0;
+  if (travel.km >= CFG.TRAVEL_LONG_KM || travel.tz >= 2) {
+    let rawT = Math.max(0, (travel.km - 1000) / 2500) * 0.65 + travel.tz * 0.22;
+    if (opts.away_b2b) rawT *= 1.35;
+    travelAdj = Math.min(CFG.TRAVEL_CAP, Number(rawT.toFixed(3)));
+  }
+
+  const predictedMargin = (hBd.rating + homeCourt + altAdj + hB2b + h3in4 + hInj)
+    - (aBd.rating + aB2b + a3in4 + aInj)
+    + splitAdj + momentumAdj + restAdj + refereeAdj + lineMoveAdj + rotAdj + paceMarginAdj
+    + fgAdj + threeAdj + tovAdj + rebAdj + ftAdj + h2hAdj + travelAdj;
+  const predictedSpread = -predictedMargin;
   const homeEdge = predictedMargin + spread;
   const awayEdge = -homeEdge;
 
@@ -695,7 +810,7 @@ function evaluateGame(game, opts) {
     if (opts.away_b2b) paceAdj -= 1.5;
     if (raw.home_3in4) paceAdj -= 0.8;
     if (raw.away_3in4) paceAdj -= 0.8;
-    predictedTotal = Number(((raw.home_ppg + raw.away_opp_ppg) / 2 + (raw.away_ppg + raw.home_opp_ppg) / 2 + paceAdj + (hInj + aInj) * 0.45).toFixed(1));
+    predictedTotal = Number(((raw.home_ppg + raw.away_opp_ppg) / 2 + (raw.away_ppg + raw.home_opp_ppg) / 2 + paceAdj + (hInj + aInj) * 0.45 + refereeTotalAdj).toFixed(1));
     if (opts.market_total !== null && opts.market_total !== undefined && opts.market_total !== "" && Number.isFinite(Number(opts.market_total))) {
       const mt = Number(opts.market_total);
       const diff = predictedTotal - mt;
@@ -2926,12 +3041,33 @@ async function syncAndRunBacktestClient() {
     const existing = getCachedBacktestHistory();
     const byId = new Map(existing.map(x => [String(x.game_id), x]));
     const nowTwMs = Date.now() + 8 * 3600 * 1000;
+    const leadDays = 3;
     const dates = [];
-    for (let off = days + 1; off >= 1; off--) {
+    for (let off = days + leadDays; off >= 1; off--) {
       const dt = new Date(nowTwMs - off * 86400000);
       const ymd = `${dt.getUTCFullYear()}${String(dt.getUTCMonth() + 1).padStart(2, "0")}${String(dt.getUTCDate()).padStart(2, "0")}`;
       dates.push(ymd);
     }
+
+    // 同步 30 隊 Standings 攻防效率與近 10 場（18 因素）
+    const standingsMap = {};
+    try {
+      const stData = await fetchJson(CFG.ESPN_STANDINGS, 8000);
+      for (const conf of stData.children || []) {
+        for (const en of conf.standings?.entries || []) {
+          const t = translateTeam(en.team?.abbreviation, en.team?.displayName);
+          const info = {};
+          for (const st of en.stats || []) {
+            const nm = String(st.name || "").toLowerCase(), ab = String(st.abbreviation || "").toUpperCase();
+            if (ab === "L10" || nm.includes("last ten")) info.last10 = st.displayValue || "";
+            else if (nm === "differential" && st.value != null) info.point_diff = Number(st.value);
+            else if (nm === "avgpointsfor" && st.value != null) info.ppg = Number(st.value);
+            else if (nm === "avgpointsagainst" && st.value != null) info.opp_ppg = Number(st.value);
+          }
+          standingsMap[t.abbr] = info;
+        }
+      }
+    } catch {}
 
     const dayEvents = {};
     await Promise.all(dates.map(async ymd => {
@@ -2941,12 +3077,19 @@ async function syncAndRunBacktestClient() {
       } catch { dayEvents[ymd] = []; }
     }));
 
-    const playedByDate = {};
+    const playedByIdx = {};
+    const lastVenue = {};
     const toFetchOdds = [];
     for (let i = 0; i < dates.length; i++) {
       const ymd = dates[i];
-      const prevSet = i > 0 ? (playedByDate[dates[i - 1]] || new Set()) : new Set();
       const todaySet = new Set();
+      const venuesToday = {};
+      const getFatigue = ab => {
+        const p1 = (playedByIdx[i - 1] || new Set()).has(ab);
+        const p2 = (playedByIdx[i - 2] || new Set()).has(ab);
+        const p3 = (playedByIdx[i - 3] || new Set()).has(ab);
+        return { rest: p1 ? 0 : (p2 ? 1 : (p3 ? 2 : 3)), b2b: p1, is3in4: (Number(p1) + Number(p2) + Number(p3)) >= 2 };
+      };
       for (const ev of dayEvents[ymd] || []) {
         const comp = ev.competitions?.[0];
         const hC = (comp?.competitors || []).find(c => c.homeAway === "home");
@@ -2955,15 +3098,19 @@ async function syncAndRunBacktestClient() {
         const hT = translateTeam(hC.team?.abbreviation, hC.team?.displayName);
         const aT = translateTeam(aC.team?.abbreviation, aC.team?.displayName);
         todaySet.add(hT.abbr); todaySet.add(aT.abbr);
-        if (i === 0) continue;
+        venuesToday[hT.abbr] = hT.abbr; venuesToday[aT.abbr] = hT.abbr;
+        if (i < leadDays) continue;
         if (String(ev.status?.type?.state || "").toLowerCase() !== "post") continue;
         const gid = String(ev.id || "");
-        if (!gid || (byId.has(gid) && byId.get(gid).closing_spread != null)) continue;
+        if (!gid || (byId.has(gid) && byId.get(gid).closing_spread != null && byId.get(gid).schema_v === 18)) continue;
         const hSc = parseInt(hC.score, 10), aSc = parseInt(aC.score, 10);
         if (Number.isNaN(hSc) || Number.isNaN(aSc)) continue;
         const getR = (c, t) => (c.records || []).find(r => (r.type || "").toLowerCase() === t || (r.name || "").toLowerCase() === t)?.summary || "";
         const homeWon = hSc > aSc;
+        const hf = getFatigue(hT.abbr), af = getFatigue(aT.abbr);
+        const hs = standingsMap[hT.abbr] || {}, as = standingsMap[aT.abbr] || {};
         toFetchOdds.push({
+          schema_v: 18,
           game_id: gid,
           game_date: `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}`,
           home_team: hT.full, home_short: hT.short, home_abbr: hT.abbr,
@@ -2972,15 +3119,25 @@ async function syncAndRunBacktestClient() {
           away_record: _btRollbackRec(getR(aC, "total"), !homeWon),
           home_home_record: _btRollbackRec(getR(hC, "home"), homeWon),
           away_away_record: _btRollbackRec(getR(aC, "road"), !homeWon),
-          home_b2b: prevSet.has(hT.abbr), away_b2b: prevSet.has(aT.abbr),
+          home_last10: hs.last10 || "", away_last10: as.last10 || "",
+          home_point_diff: hs.point_diff ?? null, away_point_diff: as.point_diff ?? null,
+          home_ppg: hs.ppg ?? null, away_ppg: as.ppg ?? null,
+          home_opp_ppg: hs.opp_ppg ?? null, away_opp_ppg: as.opp_ppg ?? null,
+          home_b2b: hf.b2b, away_b2b: af.b2b,
+          home_3in4: hf.is3in4, away_3in4: af.is3in4,
+          home_rest_days: hf.rest, away_rest_days: af.rest,
+          away_prev_venue_abbr: lastVenue[aT.abbr] || aT.abbr,
           home_score: hSc, away_score: aSc,
-          closing_spread: null, closing_total: null, home_spread_odds: null, away_spread_odds: null, odds_provider: "",
+          closing_spread: null, open_spread: null, closing_total: null,
+          home_spread_odds: null, away_spread_odds: null, odds_provider: "",
+          officials: [], season_series: "", home_rotation_out: 0, away_rotation_out: 0,
         });
       }
-      playedByDate[ymd] = todaySet;
+      playedByIdx[i] = todaySet;
+      Object.assign(lastVenue, venuesToday);
     }
 
-    msgEl.textContent = `找到 ${toFetchOdds.length} 場新完賽，正在擷取真實收盤讓分與賠率...`;
+    msgEl.textContent = `找到 ${toFetchOdds.length} 場新完賽，正在擷取收盤盤口移動、裁判、對戰與輪替缺陣（18 因素）...`;
     const batchSize = 6;
     for (let i = 0; i < toFetchOdds.length; i += batchSize) {
       const slice = toFetchOdds.slice(i, i + batchSize);
@@ -2990,10 +3147,25 @@ async function syncAndRunBacktestClient() {
           const books = parseEspnBooks(sd.pickcenter || []);
           if (books.length) {
             rec.closing_spread = books[0].home_spread;
+            rec.open_spread = books[0].open_spread;
             rec.closing_total = books[0].over_under;
             rec.home_spread_odds = books[0].home_spread_odds;
             rec.away_spread_odds = books[0].away_spread_odds;
             rec.odds_provider = books[0].bookmaker;
+          }
+          rec.officials = (sd.gameInfo?.officials || []).map(o => o.fullName || o.displayName || "").filter(Boolean);
+          const s0 = (sd.seasonseries || [])[0];
+          if (s0) rec.season_series = s0.summary || s0.seriesScore || "";
+          for (const tb of (sd.boxscore?.players || [])) {
+            const ab = translateTeam(tb.team?.abbreviation, tb.team?.displayName).abbr;
+            let dnp = 0;
+            for (const grp of tb.statistics || []) {
+              for (const ath of grp.athletes || []) {
+                if (ath.didNotPlay && !String(ath.reason || "").toLowerCase().includes("coach")) dnp++;
+              }
+            }
+            if (ab === rec.home_abbr) rec.home_rotation_out = Math.min(6, dnp);
+            else if (ab === rec.away_abbr) rec.away_rotation_out = Math.min(6, dnp);
           }
         } catch {}
         byId.set(rec.game_id, rec);
@@ -3048,13 +3220,27 @@ function runBacktestClient() {
         home_team: r.home_team, home_abbr: r.home_abbr, away_team: r.away_team, away_abbr: r.away_abbr,
         home_record: r.home_record, away_record: r.away_record,
         home_home_record: r.home_home_record, away_away_record: r.away_away_record,
-        home_last10: "", away_last10: "", home_b2b: !!r.home_b2b, away_b2b: !!r.away_b2b,
-        raw: { home_short: r.home_short || r.home_team, away_short: r.away_short || r.away_team },
+        home_last10: r.home_last10 || "", away_last10: r.away_last10 || "",
+        home_b2b: !!r.home_b2b, away_b2b: !!r.away_b2b,
+        raw: {
+          home_short: r.home_short || r.home_team, away_short: r.away_short || r.away_team,
+          home_point_diff: r.home_point_diff, away_point_diff: r.away_point_diff,
+          home_ppg: r.home_ppg, away_ppg: r.away_ppg,
+          home_opp_ppg: r.home_opp_ppg, away_opp_ppg: r.away_opp_ppg,
+          home_3in4: !!r.home_3in4, away_3in4: !!r.away_3in4,
+          home_rest_days: r.home_rest_days, away_rest_days: r.away_rest_days,
+          away_prev_venue_abbr: r.away_prev_venue_abbr || "",
+          open_spread: r.open_spread, officials: r.officials || [],
+          season_series: r.season_series || "",
+          home_rotation_out: r.home_rotation_out || 0, away_rotation_out: r.away_rotation_out || 0,
+        },
       };
       try {
+        const hRot = Number(r.home_rotation_out || 0), aRot = Number(r.away_rotation_out || 0);
         const pred = evaluateGame(g, {
           home_b2b: !!r.home_b2b, away_b2b: !!r.away_b2b,
-          home_injury_penalty: 0, away_injury_penalty: 0,
+          home_injury_penalty: hRot > 0 ? Math.min(3, hRot * 0.45) : 0,
+          away_injury_penalty: aRot > 0 ? Math.min(3, aRot * 0.45) : 0,
           market_spread: Number(r.closing_spread),
           market_total: r.closing_total,
           decimal_odds: CFG.DEFAULT_ODDS,

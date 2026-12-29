@@ -79,7 +79,7 @@ class BacktestDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             hdr,
-            text="📈 NBA 策略回測中心（歷史賽果賠率 ｜ 勝率 ｜ EV ｜ ROI ｜ 最大回撤 ｜ 資金曲線 ｜ 風險警示）",
+            text="📈 NBA 18 因素策略回測中心（歷史賽果賠率 ｜ 勝率 ｜ EV ｜ ROI ｜ 最大回撤 ｜ 資金曲線 ｜ 風險警示）",
             font=ctk.CTkFont(family=FONT_FAMILY, size=17, weight="bold"),
             text_color=c["accent_yellow"],
             anchor="w",
@@ -87,7 +87,7 @@ class BacktestDialog(ctk.CTkToplevel):
 
         self.lbl_status = ctk.CTkLabel(
             hdr,
-            text="提示：首次使用請點「同步歷史賽果並回測」向 ESPN 抓取真實收盤讓分與賠率（自動快取至 SQLite，後續重跑秒出）。",
+            text="18因素模型（傷兵/休息/主客/裁判/盤口移動/輪替/節奏/命中率/三分/失誤/籃板/罰球/對戰/攻防效率/近10場/B2B/旅行距離/海拔）｜點擊「同步歷史賽果並回測」自動擷取 ESPN 真實收盤賠率。",
             font=ctk.CTkFont(family=FONT_FAMILY, size=11),
             text_color=c["text_muted"],
             anchor="w",

@@ -175,6 +175,7 @@ class DatabaseManager:
                     over_odds REAL,
                     under_odds REAL,
                     odds_provider TEXT NOT NULL DEFAULT '',
+                    extra_json TEXT NOT NULL DEFAULT '{}',
                     updated_at TEXT NOT NULL
                 )
                 """
@@ -229,6 +230,12 @@ class DatabaseManager:
         for col, col_def in log_additions:
             if col not in log_cols:
                 conn.execute(f"ALTER TABLE analysis_logs ADD COLUMN {col} {col_def}")
+
+        bt_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(backtest_history)").fetchall()
+        }
+        if bt_cols and "extra_json" not in bt_cols:
+            conn.execute("ALTER TABLE backtest_history ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'")
 
     # ------------------------------------------------------------------
     # games 讀寫
@@ -1051,6 +1058,8 @@ class DatabaseManager:
                     a_sc = _to_optional_int(rec.get("away_score"))
                     if h_sc is None or a_sc is None:
                         continue
+                    extra_val = rec.get("extra", {})
+                    extra_json = extra_val if isinstance(extra_val, str) else json.dumps(extra_val, ensure_ascii=False)
                     conn.execute(
                         """
                         INSERT INTO backtest_history (
@@ -1060,8 +1069,8 @@ class DatabaseManager:
                             home_b2b, away_b2b, home_score, away_score,
                             closing_spread, closing_total,
                             home_spread_odds, away_spread_odds,
-                            over_odds, under_odds, odds_provider, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            over_odds, under_odds, odds_provider, extra_json, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(game_id) DO UPDATE SET
                             game_date = excluded.game_date,
                             home_team = excluded.home_team,
@@ -1083,6 +1092,10 @@ class DatabaseManager:
                             odds_provider = CASE
                                 WHEN excluded.odds_provider != '' THEN excluded.odds_provider
                                 ELSE backtest_history.odds_provider
+                            END,
+                            extra_json = CASE
+                                WHEN excluded.extra_json != '{}' THEN excluded.extra_json
+                                ELSE backtest_history.extra_json
                             END,
                             updated_at = excluded.updated_at
                         """,
@@ -1109,6 +1122,7 @@ class DatabaseManager:
                             _to_optional_float(rec.get("over_odds")),
                             _to_optional_float(rec.get("under_odds")),
                             str(rec.get("odds_provider", "")),
+                            extra_json,
                             str(rec.get("updated_at") or now_str),
                         ),
                     )
@@ -1153,6 +1167,10 @@ class DatabaseManager:
                 d = dict(r)
                 d["home_b2b"] = bool(d.get("home_b2b"))
                 d["away_b2b"] = bool(d.get("away_b2b"))
+                try:
+                    d["extra"] = json.loads(d.pop("extra_json", "{}") or "{}")
+                except json.JSONDecodeError:
+                    d["extra"] = {}
                 out.append(d)
             return out
         except sqlite3.Error as exc:

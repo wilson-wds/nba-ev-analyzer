@@ -140,6 +140,134 @@ def _rollback_record(record_str: str, won: bool) -> str:
         return record_str
 
 
+def _rollback_series(series_text: str, winner_abbr: str, loser_abbr: str) -> str:
+    """將賽後本季對戰紀錄回扣 1 勝，還原為賽前對戰狀態（避免未來洩漏）。"""
+    import re
+    txt = (series_text or "").strip()
+    if not txt:
+        return ""
+    m = re.search(r"(\d+)\s*-\s*(\d+)", txt)
+    if not m:
+        return ""
+    n1, n2 = int(m.group(1)), int(m.group(2))
+    low = txt.lower()
+    if "tied" in low:
+        # 賽後平手 n1-n1，表示賽前敗方領先 n1-(n1-1)
+        if n1 <= 1:
+            return ""
+        return f"{loser_abbr} leads series {n1}-{n1 - 1}"
+    lead_m = re.match(r"^\s*([A-Za-z]{2,4})\b", txt)
+    if not lead_m:
+        return ""
+    _, lead_std = config.translate_team_name(abbr=lead_m.group(1).upper())
+    if lead_std == winner_abbr:
+        new_w = max(0, n1 - 1)
+        if new_w == 0 and n2 == 0:
+            return ""
+        if new_w == n2:
+            return f"Series tied {new_w}-{n2}"
+        if new_w > n2:
+            return f"{winner_abbr} leads series {new_w}-{n2}"
+        return f"{loser_abbr} leads series {n2}-{new_w}"
+    # 敗方原本仍領先
+    new_l = max(0, n2 - 1)
+    if n1 == 0 and new_l == 0:
+        return ""
+    return f"{loser_abbr} leads series {n1}-{new_l}"
+
+
+def _fetch_all_team_season_profiles(sess: requests.Session) -> dict[str, dict[str, Any]]:
+    """一次抓取 NBA 30 隊賽季攻防效率、近10場、命中率、三分、罰球、籃板、失誤與節奏指標。"""
+    profiles: dict[str, dict[str, Any]] = {}
+    team_ids: dict[str, str] = {}
+    try:
+        r = sess.get(
+            config.ESPN_STANDINGS_URL,
+            headers=config.REQUEST_HEADERS,
+            timeout=config.REQUEST_TIMEOUT,
+        )
+        r.raise_for_status()
+        data = r.json()
+        for conf in data.get("children", []) or []:
+            for entry in (conf.get("standings") or {}).get("entries") or []:
+                team = entry.get("team") or {}
+                tid = str(team.get("id", "")).strip()
+                _, std_abbr = config.translate_team_name(
+                    abbr=str(team.get("abbreviation", "")),
+                    en_name=str(team.get("displayName", "")),
+                )
+                if not std_abbr:
+                    continue
+                if tid:
+                    team_ids[std_abbr] = tid
+                info: dict[str, Any] = {}
+                for st in entry.get("stats") or []:
+                    st_name = str(st.get("name", "")).lower()
+                    st_abbr = str(st.get("abbreviation", "")).upper()
+                    disp = str(st.get("displayValue", "")).strip()
+                    val = st.get("value")
+                    if st_abbr == "L10" or "last ten" in st_name:
+                        info["last10"] = disp
+                    elif st_name == "differential" and val is not None:
+                        info["point_diff"] = float(val)
+                    elif st_name == "avgpointsfor" and val is not None:
+                        info["ppg"] = float(val)
+                    elif st_name == "avgpointsagainst" and val is not None:
+                        info["opp_ppg"] = float(val)
+                    elif st_name == "streak":
+                        info["streak"] = disp
+                profiles[std_abbr] = info
+    except Exception as exc:
+        logger.warning("同步 Standings 30 隊資料失敗：%s", exc)
+
+    def _fetch_one_stats(item: tuple[str, str]) -> tuple[str, dict[str, float]]:
+        abbr, tid = item
+        out: dict[str, float] = {}
+        try:
+            url = config.ESPN_TEAM_STATS_URL_TMPL.format(team_id=tid)
+            r = sess.get(url, headers=config.REQUEST_HEADERS, timeout=config.REQUEST_TIMEOUT)
+            r.raise_for_status()
+            d = r.json()
+            raw_s: dict[str, float] = {}
+            cats = ((d.get("results") or {}).get("stats") or {}).get("categories") or []
+            if not cats:
+                cats = (d.get("splits") or {}).get("categories") or []
+            for cat in cats:
+                for st in cat.get("stats") or []:
+                    nm = str(st.get("name", "")).strip()
+                    v = st.get("value")
+                    if nm and v is not None:
+                        try:
+                            raw_s[nm] = float(v)
+                        except (TypeError, ValueError):
+                            pass
+            if "fieldGoalPct" in raw_s:
+                out["fg_pct"] = round(raw_s["fieldGoalPct"], 1)
+            if "threePointFieldGoalPct" in raw_s:
+                out["three_pct"] = round(raw_s["threePointFieldGoalPct"], 1)
+            if "freeThrowPct" in raw_s:
+                out["ft_pct"] = round(raw_s["freeThrowPct"], 1)
+            if "avgRebounds" in raw_s:
+                out["avg_reb"] = round(raw_s["avgRebounds"], 1)
+            tov = raw_s.get("avgTurnovers") or raw_s.get("avgTotalTurnovers")
+            if tov is not None:
+                out["avg_tov"] = round(tov, 1)
+            fga = raw_s.get("avgFieldGoalsAttempted")
+            fta = raw_s.get("avgFreeThrowsAttempted")
+            orb = raw_s.get("avgOffensiveRebounds") or 0.0
+            if fga is not None and fta is not None and tov is not None:
+                out["pace_est"] = round(fga - orb + tov + 0.44 * fta, 1)
+        except Exception:
+            pass
+        return abbr, out
+
+    if team_ids:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for abbr, stats_d in pool.map(_fetch_one_stats, team_ids.items()):
+                profiles.setdefault(abbr, {}).update(stats_d)
+    return profiles
+
+
 def sync_nba_historical_games(
     db: DatabaseManager,
     *,
@@ -147,24 +275,29 @@ def sync_nba_historical_games(
     session: requests.Session | None = None,
     progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, int]:
-    """同步近 N 天已完賽 NBA 賽事與真實收盤賠率並快取至 SQLite。
+    """同步近 N 天已完賽 NBA 賽事、真實收盤賠率與 18 因素歷史特徵並快取至 SQLite。
 
-    已存在且具有收盤讓分的場次自動略過，加速重複回測。
+    已存在且已含 18 因素特徵與收盤讓分的場次自動略過，加速重複回測。
     """
     sess = session or requests.Session()
     days = max(1, min(45, int(days)))
     existing_rows = db.load_backtest_games(sport="nba", days=days + 3, require_spread=True, limit=1000)
-    cached_ids = {str(r["game_id"]) for r in existing_rows}
+    cached_ids = {
+        str(r["game_id"])
+        for r in existing_rows
+        if isinstance(r.get("extra"), dict) and r["extra"].get("schema_v") == 18
+    }
 
     now_tw = datetime.now(TW_TZ)
-    # 往前多抓 1 天用於 B2B 判定
+    # 往前多抓 3 天用於精確計算 B2B、4天3戰、休兵天數與客隊前一場場館（旅行距離）
+    lead_days = 3
     date_list = [
         (now_tw - timedelta(days=offset)).strftime("%Y%m%d")
-        for offset in range(days + 1, 0, -1)
+        for offset in range(days + lead_days, 0, -1)
     ]
 
     if progress_cb:
-        progress_cb(f"正在抓取 ESPN 近 {days} 天歷史賽程清單...")
+        progress_cb(f"正在抓取 ESPN 近 {days} 天歷史賽程與 30 隊 18 因素數據...")
 
     def _fetch_day_scoreboard(ymd: str) -> tuple[str, list[dict[str, Any]]]:
         try:
@@ -182,19 +315,29 @@ def sync_nba_historical_games(
             return ymd, []
 
     day_events: dict[str, list[dict[str, Any]]] = {}
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        fut_profiles = pool.submit(_fetch_all_team_season_profiles, sess)
         for ymd, evs in pool.map(_fetch_day_scoreboard, date_list):
             day_events[ymd] = evs
+        team_profiles = fut_profiles.result()
 
-    # 整理每日出賽隊伍（推算 B2B）與待補收盤賠率之完賽清單
-    played_by_date: dict[str, set[str]] = {}
+    # 逐日追蹤每隊出賽紀錄與比賽場館（推算 B2B、4天3戰、休兵天數、跨城旅行距離）
+    played_by_date: dict[int, set[str]] = {}
+    last_venue_by_team: dict[str, str] = {}
     pending_games: list[dict[str, Any]] = []
     skipped_cached = 0
 
     for idx, ymd in enumerate(date_list):
         teams_today: set[str] = set()
-        prev_ymd = date_list[idx - 1] if idx > 0 else ""
-        prev_teams = played_by_date.get(prev_ymd, set())
+        venues_today: dict[str, str] = {}
+
+        def _team_fatigue(ab: str) -> tuple[int, bool, bool]:
+            p1 = ab in played_by_date.get(idx - 1, set())
+            p2 = ab in played_by_date.get(idx - 2, set())
+            p3 = ab in played_by_date.get(idx - 3, set())
+            rest = 0 if p1 else (1 if p2 else (2 if p3 else 3))
+            is_3in4 = (int(p1) + int(p2) + int(p3)) >= 2
+            return rest, p1, is_3in4
 
         for ev in day_events.get(ymd, []):
             comp = (ev.get("competitions") or [{}])[0]
@@ -218,9 +361,11 @@ def sync_nba_historical_games(
             )
             teams_today.add(h_abbr)
             teams_today.add(a_abbr)
+            venues_today[h_abbr] = h_abbr
+            venues_today[a_abbr] = h_abbr
 
-            # 第一天僅作 B2B 參考日，不寫入回測區間
-            if idx == 0:
+            # 前 lead_days 天僅作疲勞與旅行場館暖身，不寫入回測區間
+            if idx < lead_days:
                 continue
 
             st_state = str(((ev.get("status") or {}).get("type") or {}).get("state", "")).lower()
@@ -252,6 +397,13 @@ def sync_nba_historical_games(
             h_home_pre = _rollback_record(h_home_rec, won=home_won)
             a_away_pre = _rollback_record(a_away_rec, won=not home_won)
 
+            h_rest, h_b2b, h_3in4 = _team_fatigue(h_abbr)
+            a_rest, a_b2b, a_3in4 = _team_fatigue(a_abbr)
+            away_prev_venue = last_venue_by_team.get(a_abbr, a_abbr)
+
+            hp = team_profiles.get(h_abbr, {})
+            ap = team_profiles.get(a_abbr, {})
+
             g_date = f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:8]}"
             pending_games.append(
                 {
@@ -266,8 +418,8 @@ def sync_nba_historical_games(
                     "away_record": a_rec_pre,
                     "home_home_record": h_home_pre,
                     "away_away_record": a_away_pre,
-                    "home_b2b": h_abbr in prev_teams,
-                    "away_b2b": a_abbr in prev_teams,
+                    "home_b2b": h_b2b,
+                    "away_b2b": a_b2b,
                     "home_score": h_sc,
                     "away_score": a_sc,
                     "closing_spread": None,
@@ -277,12 +429,46 @@ def sync_nba_historical_games(
                     "over_odds": None,
                     "under_odds": None,
                     "odds_provider": "",
+                    "extra": {
+                        "schema_v": 18,
+                        "home_rest_days": h_rest,
+                        "away_rest_days": a_rest,
+                        "home_3in4": h_3in4,
+                        "away_3in4": a_3in4,
+                        "away_prev_venue_abbr": away_prev_venue,
+                        "home_last10": hp.get("last10", ""),
+                        "away_last10": ap.get("last10", ""),
+                        "home_point_diff": hp.get("point_diff"),
+                        "away_point_diff": ap.get("point_diff"),
+                        "home_ppg": hp.get("ppg"),
+                        "away_ppg": ap.get("ppg"),
+                        "home_opp_ppg": hp.get("opp_ppg"),
+                        "away_opp_ppg": ap.get("opp_ppg"),
+                        "home_fg_pct": hp.get("fg_pct"),
+                        "away_fg_pct": ap.get("fg_pct"),
+                        "home_3p_pct": hp.get("three_pct"),
+                        "away_3p_pct": ap.get("three_pct"),
+                        "home_ft_pct": hp.get("ft_pct"),
+                        "away_ft_pct": ap.get("ft_pct"),
+                        "home_reb": hp.get("avg_reb"),
+                        "away_reb": ap.get("avg_reb"),
+                        "home_tov": hp.get("avg_tov"),
+                        "away_tov": ap.get("avg_tov"),
+                        "home_pace": hp.get("pace_est"),
+                        "away_pace": ap.get("pace_est"),
+                        "open_spread": None,
+                        "officials": [],
+                        "season_series": "",
+                        "home_rotation_out": 0,
+                        "away_rotation_out": 0,
+                    },
                 }
             )
-        played_by_date[ymd] = teams_today
+        played_by_date[idx] = teams_today
+        last_venue_by_team.update(venues_today)
 
     if progress_cb:
-        progress_cb(f"找到 {len(pending_games)} 場新完賽場次，正在擷取真實收盤讓分與賠率（已快取 {skipped_cached} 場）...")
+        progress_cb(f"找到 {len(pending_games)} 場新完賽場次，正在擷取收盤盤口移動、裁判組、對戰與輪替缺陣（已快取 {skipped_cached} 場）...")
 
     def _enrich_closing_odds(rec: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -294,6 +480,9 @@ def sync_nba_historical_games(
             )
             r.raise_for_status()
             sd = r.json()
+            ex = rec.setdefault("extra", {})
+
+            # 1. 收盤盤口＋開盤盤口（盤口移動）
             books = parse_espn_bookmaker_odds(sd.get("pickcenter") or [])
             if books:
                 b0 = books[0]
@@ -304,8 +493,47 @@ def sync_nba_historical_games(
                 rec["over_odds"] = b0.get("over_odds")
                 rec["under_odds"] = b0.get("under_odds")
                 rec["odds_provider"] = str(b0.get("bookmaker") or "ESPN/DraftKings")
+                if b0.get("open_spread") is not None:
+                    ex["open_spread"] = b0.get("open_spread")
+
+            # 2. 執法裁判組
+            officials_raw = (sd.get("gameInfo") or {}).get("officials") or []
+            ex["officials"] = [
+                str(o.get("fullName") or o.get("displayName") or "").strip()
+                for o in officials_raw
+                if isinstance(o, dict) and str(o.get("fullName") or o.get("displayName") or "").strip()
+            ]
+
+            # 3. 本季歷史對戰紀錄（還原為賽前狀態防洩漏）
+            series_list = sd.get("seasonseries") or []
+            if isinstance(series_list, list) and series_list:
+                s0 = series_list[0] or {}
+                raw_series = str(s0.get("summary") or s0.get("seriesScore") or "").strip()
+                h_won = int(rec["home_score"]) > int(rec["away_score"])
+                winner = rec["home_abbr"] if h_won else rec["away_abbr"]
+                loser = rec["away_abbr"] if h_won else rec["home_abbr"]
+                ex["season_series"] = _rollback_series(raw_series, winner, loser)
+
+            # 4. 歷史傷病與輪替缺陣人數（排除純教練決定 Coach's Decision）
+            for tb in (sd.get("boxscore") or {}).get("players") or []:
+                t_obj = tb.get("team") or {}
+                _, std_ab = config.translate_team_name(
+                    abbr=str(t_obj.get("abbreviation", "")),
+                    en_name=str(t_obj.get("displayName", "")),
+                )
+                dnp_cnt = 0
+                for grp in tb.get("statistics") or []:
+                    for ath in grp.get("athletes") or []:
+                        if ath.get("didNotPlay"):
+                            reason = str(ath.get("reason") or "").lower()
+                            if "coach" not in reason:
+                                dnp_cnt += 1
+                if std_ab == rec["home_abbr"]:
+                    ex["home_rotation_out"] = min(6, dnp_cnt)
+                elif std_ab == rec["away_abbr"]:
+                    ex["away_rotation_out"] = min(6, dnp_cnt)
         except Exception as exc:
-            logger.debug("擷取歷史收盤賠率失敗 (%s): %s", rec["game_id"], exc)
+            logger.debug("擷取歷史 18 因素與收盤賠率失敗 (%s): %s", rec["game_id"], exc)
         return rec
 
     enriched: list[dict[str, Any]] = []
@@ -368,6 +596,11 @@ def run_backtest_on_historical_games(
         away_short = config.translate_team_name(abbr=str(g.get("away_abbr", "")), short=True)[0]
         h_odds = g.get("home_spread_odds")
         a_odds = g.get("away_spread_odds")
+        ex = g.get("extra") if isinstance(g.get("extra"), dict) else {}
+        h_rot = int(ex.get("home_rotation_out") or 0)
+        a_rot = int(ex.get("away_rotation_out") or 0)
+        raw_offs = ex.get("officials") or ()
+        offs_tuple = tuple(str(x) for x in raw_offs if str(x).strip()) if isinstance(raw_offs, (list, tuple)) else ()
 
         try:
             pred = evaluate_matchup(
@@ -380,8 +613,40 @@ def run_backtest_on_historical_games(
                     away_record=str(g.get("away_record", "")),
                     home_home_record=str(g.get("home_home_record", "")),
                     away_away_record=str(g.get("away_away_record", "")),
+                    home_last10=str(ex.get("home_last10") or ""),
+                    away_last10=str(ex.get("away_last10") or ""),
+                    home_point_diff=ex.get("home_point_diff"),
+                    away_point_diff=ex.get("away_point_diff"),
+                    home_ppg=ex.get("home_ppg"),
+                    away_ppg=ex.get("away_ppg"),
+                    home_opp_ppg=ex.get("home_opp_ppg"),
+                    away_opp_ppg=ex.get("away_opp_ppg"),
                     home_b2b=bool(g.get("home_b2b")),
                     away_b2b=bool(g.get("away_b2b")),
+                    home_3in4=bool(ex.get("home_3in4", False)),
+                    away_3in4=bool(ex.get("away_3in4", False)),
+                    home_rest_days=ex.get("home_rest_days"),
+                    away_rest_days=ex.get("away_rest_days"),
+                    home_injury_penalty=round(min(3.0, h_rot * 0.45), 2) if h_rot > 0 else 0.0,
+                    away_injury_penalty=round(min(3.0, a_rot * 0.45), 2) if a_rot > 0 else 0.0,
+                    home_rotation_out=h_rot,
+                    away_rotation_out=a_rot,
+                    open_spread=ex.get("open_spread"),
+                    officials=offs_tuple,
+                    home_pace=ex.get("home_pace"),
+                    away_pace=ex.get("away_pace"),
+                    home_fg_pct=ex.get("home_fg_pct"),
+                    away_fg_pct=ex.get("away_fg_pct"),
+                    home_3p_pct=ex.get("home_3p_pct"),
+                    away_3p_pct=ex.get("away_3p_pct"),
+                    home_ft_pct=ex.get("home_ft_pct"),
+                    away_ft_pct=ex.get("away_ft_pct"),
+                    home_reb=ex.get("home_reb"),
+                    away_reb=ex.get("away_reb"),
+                    home_tov=ex.get("home_tov"),
+                    away_tov=ex.get("away_tov"),
+                    season_series=str(ex.get("season_series") or ""),
+                    away_prev_venue_abbr=str(ex.get("away_prev_venue_abbr") or ""),
                     market_spread=float(sp),
                     market_total=float(g["closing_total"]) if g.get("closing_total") is not None else None,
                     decimal_odds=config.DEFAULT_DECIMAL_ODDS,
@@ -424,7 +689,10 @@ def run_backtest_on_historical_games(
             }
         )
 
-    note = f"資料來源：ESPN 近 {cfg.days} 天真實完賽比分與收盤賠率（已還原賽前戰績防未來洩漏）"
+    note = (
+        f"資料來源：ESPN 近 {cfg.days} 天真實完賽比分與收盤賠率"
+        f"｜18 因素全模型（傷兵/休息/主客/裁判/盤口移動/輪替/節奏/命中率/三分/失誤/籃板/罰球/對戰/攻防效率/近10場/B2B/旅行距離/海拔）"
+    )
     return _simulate_equity_and_stats(
         candidates=candidates,
         total_scanned=len(games),
