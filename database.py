@@ -125,6 +125,67 @@ class DatabaseManager:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS odds_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    game_id TEXT NOT NULL,
+                    game_date TEXT NOT NULL DEFAULT '',
+                    sport TEXT NOT NULL DEFAULT 'nba',
+                    league_slug TEXT NOT NULL DEFAULT 'nba',
+                    bookmaker TEXT NOT NULL DEFAULT '',
+                    home_spread REAL,
+                    over_under REAL,
+                    home_spread_odds REAL,
+                    away_spread_odds REAL,
+                    over_odds REAL,
+                    under_odds REAL,
+                    captured_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_odds_snapshots_game_time
+                ON odds_snapshots (game_id, captured_at DESC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS backtest_history (
+                    game_id TEXT PRIMARY KEY,
+                    game_date TEXT NOT NULL,
+                    sport TEXT NOT NULL DEFAULT 'nba',
+                    home_team TEXT NOT NULL,
+                    home_abbr TEXT NOT NULL,
+                    away_team TEXT NOT NULL,
+                    away_abbr TEXT NOT NULL,
+                    home_record TEXT NOT NULL DEFAULT '',
+                    away_record TEXT NOT NULL DEFAULT '',
+                    home_home_record TEXT NOT NULL DEFAULT '',
+                    away_away_record TEXT NOT NULL DEFAULT '',
+                    home_b2b INTEGER NOT NULL DEFAULT 0,
+                    away_b2b INTEGER NOT NULL DEFAULT 0,
+                    home_score INTEGER NOT NULL,
+                    away_score INTEGER NOT NULL,
+                    closing_spread REAL,
+                    closing_total REAL,
+                    home_spread_odds REAL,
+                    away_spread_odds REAL,
+                    over_odds REAL,
+                    under_odds REAL,
+                    odds_provider TEXT NOT NULL DEFAULT '',
+                    extra_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_backtest_history_date
+                ON backtest_history (sport, game_date DESC)
+                """
+            )
             self._migrate_schema(conn)
 
     @staticmethod
@@ -169,6 +230,12 @@ class DatabaseManager:
         for col, col_def in log_additions:
             if col not in log_cols:
                 conn.execute(f"ALTER TABLE analysis_logs ADD COLUMN {col} {col_def}")
+
+        bt_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(backtest_history)").fetchall()
+        }
+        if bt_cols and "extra_json" not in bt_cols:
+            conn.execute("ALTER TABLE backtest_history ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'")
 
     # ------------------------------------------------------------------
     # games 讀寫
@@ -353,14 +420,17 @@ class DatabaseManager:
         """載入最後一次成功快取的同日期批次賽程，回傳 (games, last_updated_at)。"""
         try:
             with self._connect() as conn:
-                conds: list[str] = ["sport = ?"]
-                params: list[Any] = [sport]
+                conds: list[str] = []
+                params: list[Any] = []
+                if sport and sport not in ("all", "tw_all"):
+                    conds.append("sport = ?")
+                    params.append(sport)
                 if not include_demo:
                     conds.append("is_demo = 0")
-                if league_slug and league_slug not in ("all", "soccer_all"):
+                if league_slug and league_slug not in ("all", "tw_all", "soccer_all"):
                     conds.append("league_slug = ?")
                     params.append(league_slug)
-                where_sql = "WHERE " + " AND ".join(conds)
+                where_sql = ("WHERE " + " AND ".join(conds)) if conds else ""
 
                 latest = conn.execute(
                     f"""
@@ -706,6 +776,406 @@ class DatabaseManager:
             "total_pushes": tot_p,
             "total_win_rate": round(tot_win_rate, 1) if tot_win_rate is not None else None,
         }
+
+    # ------------------------------------------------------------------
+    # odds_snapshots 讀寫與球隊近期得失分／過盤／大小分客觀統計
+    # ------------------------------------------------------------------
+    def save_odds_snapshots(
+        self,
+        games: list[dict[str, Any]],
+        *,
+        is_demo: bool = False,
+    ) -> int:
+        """記錄每日抓取的盤口快照（僅於首次或盤口數值變動時寫入，避免重複膨脹）。"""
+        if not games or is_demo:
+            return 0
+
+        now_str = _now_tw_str()
+        today_prefix = now_str[:10]
+        inserted = 0
+
+        try:
+            with self._connect() as conn:
+                for g in games:
+                    if g.get("is_demo"):
+                        continue
+                    gid = str(g.get("game_id", "")).strip()
+                    if not gid or gid.startswith("DEMO_"):
+                        continue
+                    raw = g.get("raw") if isinstance(g.get("raw"), dict) else {}
+                    books = raw.get("bookmakers") or []
+                    sport = str(g.get("sport") or raw.get("sport") or "nba")
+                    slug = str(g.get("league_slug") or raw.get("league_slug") or "nba")
+                    g_date = str(g.get("game_date") or "")
+
+                    candidates: list[dict[str, Any]] = []
+                    if books:
+                        for bm in books[:5]:
+                            if isinstance(bm, dict):
+                                candidates.append(bm)
+                    elif g.get("ref_spread") is not None or g.get("ref_over_under") is not None:
+                        candidates.append(
+                            {
+                                "bookmaker": str(raw.get("odds_provider") or "參考盤口"),
+                                "home_spread": g.get("ref_spread"),
+                                "over_under": g.get("ref_over_under"),
+                                "home_spread_odds": raw.get("home_spread_odds"),
+                                "away_spread_odds": raw.get("away_spread_odds"),
+                                "over_odds": raw.get("over_odds"),
+                                "under_odds": raw.get("under_odds"),
+                            }
+                        )
+
+                    for bm in candidates:
+                        bm_name = str(bm.get("bookmaker") or "參考盤口").strip()
+                        sp = _to_optional_float(bm.get("home_spread"))
+                        ou = _to_optional_float(bm.get("over_under"))
+                        if sp is None and ou is None:
+                            continue
+                        h_od = _to_optional_float(bm.get("home_spread_odds"))
+                        a_od = _to_optional_float(bm.get("away_spread_odds"))
+                        o_od = _to_optional_float(bm.get("over_odds"))
+                        u_od = _to_optional_float(bm.get("under_odds"))
+
+                        last = conn.execute(
+                            """
+                            SELECT home_spread, over_under, captured_at
+                            FROM odds_snapshots
+                            WHERE game_id = ? AND bookmaker = ?
+                            ORDER BY id DESC LIMIT 1
+                            """,
+                            (gid, bm_name),
+                        ).fetchone()
+
+                        if last is not None:
+                            same_day = str(last["captured_at"] or "").startswith(today_prefix)
+                            same_sp = last["home_spread"] == sp
+                            same_ou = last["over_under"] == ou
+                            if same_day and same_sp and same_ou:
+                                continue
+
+                        conn.execute(
+                            """
+                            INSERT INTO odds_snapshots (
+                                game_id, game_date, sport, league_slug, bookmaker,
+                                home_spread, over_under,
+                                home_spread_odds, away_spread_odds,
+                                over_odds, under_odds, captured_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (gid, g_date, sport, slug, bm_name, sp, ou, h_od, a_od, o_od, u_od, now_str),
+                        )
+                        inserted += 1
+        except sqlite3.Error as exc:
+            logger.exception("寫入 odds_snapshots 失敗: %s", exc)
+            return 0
+        return inserted
+
+    def get_game_odds_snapshots(
+        self,
+        game_id: str,
+        *,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """讀取單場歷史盤口快照清單（依時間由舊到新）。"""
+        if not game_id:
+            return []
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM odds_snapshots
+                    WHERE game_id = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (game_id.strip(), limit),
+                ).fetchall()
+            return [dict(r) for r in reversed(rows)]
+        except sqlite3.Error as exc:
+            logger.exception("讀取 odds_snapshots 失敗 (%s): %s", game_id, exc)
+            return []
+
+    def get_team_recent_trends(
+        self,
+        team_abbr: str,
+        *,
+        sport: str = "nba",
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """依據本機 SQLite 累積的完賽快照，統計單隊近期得失分分布、歷史讓分過盤與大小分趨勢。"""
+        abbr = (team_abbr or "").strip().upper()
+        empty = {
+            "team_abbr": abbr,
+            "sample_size": 0,
+            "avg_pts_for": None,
+            "avg_pts_against": None,
+            "avg_total": None,
+            "avg_margin": None,
+            "ats_wins": 0,
+            "ats_losses": 0,
+            "ats_pushes": 0,
+            "ou_overs": 0,
+            "ou_unders": 0,
+            "ou_pushes": 0,
+            "recent_games": [],
+        }
+        if not abbr:
+            return empty
+
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM games
+                    WHERE is_demo = 0 AND sport = ?
+                      AND (UPPER(home_abbr) = ? OR UPPER(away_abbr) = ?)
+                    ORDER BY game_date DESC, start_time_tw DESC
+                    LIMIT 60
+                    """,
+                    (sport, abbr, abbr),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            logger.exception("查詢球隊歷史趨勢失敗 (%s): %s", abbr, exc)
+            return empty
+
+        pts_for_list: list[int] = []
+        pts_against_list: list[int] = []
+        totals_list: list[int] = []
+        margins_list: list[int] = []
+        ats_w = ats_l = ats_p = 0
+        ou_o = ou_u = ou_p = 0
+        recent_games: list[dict[str, Any]] = []
+
+        for row in rows:
+            g = self._row_to_game_dict(row)
+            raw = g.get("raw") or {}
+            if str(raw.get("game_state", "")).lower() != "post":
+                continue
+            h_sc = _to_optional_int(raw.get("home_score"))
+            a_sc = _to_optional_int(raw.get("away_score"))
+            if h_sc is None or a_sc is None:
+                continue
+
+            is_home = str(g.get("home_abbr", "")).upper() == abbr
+            pf = h_sc if is_home else a_sc
+            pa = a_sc if is_home else h_sc
+            tot = h_sc + a_sc
+            margin = pf - pa
+
+            pts_for_list.append(pf)
+            pts_against_list.append(pa)
+            totals_list.append(tot)
+            margins_list.append(margin)
+
+            ref_sp = _to_optional_float(g.get("ref_spread"))
+            ats_tag = ""
+            if ref_sp is not None:
+                team_sp = ref_sp if is_home else -ref_sp
+                diff_ats = margin + team_sp
+                if abs(diff_ats) <= 1e-9:
+                    ats_p += 1
+                    ats_tag = "走"
+                elif diff_ats > 0:
+                    ats_w += 1
+                    ats_tag = "過"
+                else:
+                    ats_l += 1
+                    ats_tag = "未"
+
+            ref_ou = _to_optional_float(g.get("ref_over_under"))
+            ou_tag = ""
+            if ref_ou is not None:
+                diff_ou = tot - ref_ou
+                if abs(diff_ou) <= 1e-9:
+                    ou_p += 1
+                    ou_tag = "走"
+                elif diff_ou > 0:
+                    ou_o += 1
+                    ou_tag = "大"
+                else:
+                    ou_u += 1
+                    ou_tag = "小"
+
+            opp_short = (
+                str(raw.get("away_short") or g.get("away_abbr") or "")
+                if is_home
+                else str(raw.get("home_short") or g.get("home_abbr") or "")
+            )
+            recent_games.append(
+                {
+                    "game_date": g.get("game_date", ""),
+                    "is_home": is_home,
+                    "opp": opp_short,
+                    "pts_for": pf,
+                    "pts_against": pa,
+                    "total": tot,
+                    "ref_spread": ref_sp,
+                    "ref_ou": ref_ou,
+                    "ats": ats_tag,
+                    "ou": ou_tag,
+                }
+            )
+            if len(recent_games) >= limit:
+                break
+
+        n = len(recent_games)
+        if n == 0:
+            return empty
+
+        return {
+            "team_abbr": abbr,
+            "sample_size": n,
+            "avg_pts_for": round(sum(pts_for_list) / n, 1),
+            "avg_pts_against": round(sum(pts_against_list) / n, 1),
+            "avg_total": round(sum(totals_list) / n, 1),
+            "avg_margin": round(sum(margins_list) / n, 1),
+            "ats_wins": ats_w,
+            "ats_losses": ats_l,
+            "ats_pushes": ats_p,
+            "ou_overs": ou_o,
+            "ou_unders": ou_u,
+            "ou_pushes": ou_p,
+            "recent_games": recent_games,
+        }
+
+    # ------------------------------------------------------------------
+    # backtest_history 讀寫（歷史完賽比分與收盤賠率快取，供策略回測使用）
+    # ------------------------------------------------------------------
+    def save_backtest_games(self, records: list[dict[str, Any]]) -> int:
+        """批次寫入或更新歷史完賽賽果與收盤賠率。"""
+        if not records:
+            return 0
+        now_str = _now_tw_str()
+        saved = 0
+        try:
+            with self._connect() as conn:
+                for rec in records:
+                    gid = str(rec.get("game_id", "")).strip()
+                    if not gid:
+                        continue
+                    h_sc = _to_optional_int(rec.get("home_score"))
+                    a_sc = _to_optional_int(rec.get("away_score"))
+                    if h_sc is None or a_sc is None:
+                        continue
+                    extra_val = rec.get("extra", {})
+                    extra_json = extra_val if isinstance(extra_val, str) else json.dumps(extra_val, ensure_ascii=False)
+                    conn.execute(
+                        """
+                        INSERT INTO backtest_history (
+                            game_id, game_date, sport,
+                            home_team, home_abbr, away_team, away_abbr,
+                            home_record, away_record, home_home_record, away_away_record,
+                            home_b2b, away_b2b, home_score, away_score,
+                            closing_spread, closing_total,
+                            home_spread_odds, away_spread_odds,
+                            over_odds, under_odds, odds_provider, extra_json, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(game_id) DO UPDATE SET
+                            game_date = excluded.game_date,
+                            home_team = excluded.home_team,
+                            away_team = excluded.away_team,
+                            home_record = excluded.home_record,
+                            away_record = excluded.away_record,
+                            home_home_record = excluded.home_home_record,
+                            away_away_record = excluded.away_away_record,
+                            home_b2b = excluded.home_b2b,
+                            away_b2b = excluded.away_b2b,
+                            home_score = excluded.home_score,
+                            away_score = excluded.away_score,
+                            closing_spread = COALESCE(excluded.closing_spread, backtest_history.closing_spread),
+                            closing_total = COALESCE(excluded.closing_total, backtest_history.closing_total),
+                            home_spread_odds = COALESCE(excluded.home_spread_odds, backtest_history.home_spread_odds),
+                            away_spread_odds = COALESCE(excluded.away_spread_odds, backtest_history.away_spread_odds),
+                            over_odds = COALESCE(excluded.over_odds, backtest_history.over_odds),
+                            under_odds = COALESCE(excluded.under_odds, backtest_history.under_odds),
+                            odds_provider = CASE
+                                WHEN excluded.odds_provider != '' THEN excluded.odds_provider
+                                ELSE backtest_history.odds_provider
+                            END,
+                            extra_json = CASE
+                                WHEN excluded.extra_json != '{}' THEN excluded.extra_json
+                                ELSE backtest_history.extra_json
+                            END,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            gid,
+                            str(rec.get("game_date", "")),
+                            str(rec.get("sport") or "nba"),
+                            str(rec.get("home_team", "")),
+                            str(rec.get("home_abbr", "")).upper(),
+                            str(rec.get("away_team", "")),
+                            str(rec.get("away_abbr", "")).upper(),
+                            str(rec.get("home_record", "")),
+                            str(rec.get("away_record", "")),
+                            str(rec.get("home_home_record", "")),
+                            str(rec.get("away_away_record", "")),
+                            1 if rec.get("home_b2b") else 0,
+                            1 if rec.get("away_b2b") else 0,
+                            h_sc,
+                            a_sc,
+                            _to_optional_float(rec.get("closing_spread")),
+                            _to_optional_float(rec.get("closing_total")),
+                            _to_optional_float(rec.get("home_spread_odds")),
+                            _to_optional_float(rec.get("away_spread_odds")),
+                            _to_optional_float(rec.get("over_odds")),
+                            _to_optional_float(rec.get("under_odds")),
+                            str(rec.get("odds_provider", "")),
+                            extra_json,
+                            str(rec.get("updated_at") or now_str),
+                        ),
+                    )
+                    saved += 1
+        except sqlite3.Error as exc:
+            logger.exception("寫入 backtest_history 失敗: %s", exc)
+            return 0
+        return saved
+
+    def load_backtest_games(
+        self,
+        *,
+        sport: str = "nba",
+        days: int | None = None,
+        require_spread: bool = True,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """依日期由舊到新讀取歷史回測賽果與收盤賠率。"""
+        try:
+            conds = ["sport = ?"]
+            params: list[Any] = [sport]
+            if require_spread:
+                conds.append("closing_spread IS NOT NULL")
+            if days is not None and days > 0:
+                cutoff = (datetime.now(TW_TZ) - timedelta(days=days + 1)).strftime("%Y-%m-%d")
+                conds.append("game_date >= ?")
+                params.append(cutoff)
+            params.append(limit)
+            where_sql = " AND ".join(conds)
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM backtest_history
+                    WHERE {where_sql}
+                    ORDER BY game_date ASC, game_id ASC
+                    LIMIT ?
+                    """,
+                    tuple(params),
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["home_b2b"] = bool(d.get("home_b2b"))
+                d["away_b2b"] = bool(d.get("away_b2b"))
+                try:
+                    d["extra"] = json.loads(d.pop("extra_json", "{}") or "{}")
+                except json.JSONDecodeError:
+                    d["extra"] = {}
+                out.append(d)
+            return out
+        except sqlite3.Error as exc:
+            logger.exception("讀取 backtest_history 失敗: %s", exc)
+            return []
 
     # ------------------------------------------------------------------
     # app_settings 讀寫（保存多莊家 API Key 等本機偏好設定）

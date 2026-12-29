@@ -10,7 +10,7 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="apple-touch-icon" href="/static/icon.svg" />
-  <title>NBA 即時比分與運彩 EV 分析儀</title>
+  <title>NBA 賽前客觀數據情報與統計分析儀</title>
   <style>
     :root {
       --bg-main: #121212;
@@ -285,13 +285,15 @@
   <header class="topbar">
     <div class="topbar-row">
       <div class="brand">
-        <span class="brand-title">NBA 運彩分析儀</span>
-        <span class="brand-ver">v2.0</span>
+        <span class="brand-title">NBA 賽前數據情報儀</span>
+        <span class="brand-ver">v2.6</span>
       </div>
       <div class="icon-actions">
-        <button id="btnAutoRefresh" class="icon-btn" onclick="toggleAutoRefresh()">⏱ 60s自動</button>
-        <button class="icon-btn" onclick="openSettings()">⚙ 莊家</button>
-        <button class="icon-btn" onclick="loadGames(currentMode, true)">↻ 刷新</button>
+        <button id="btnSourceToggle" class="icon-btn active" onclick="toggleDataSource()">🇹🇼 運彩JSON</button>
+        <button class="icon-btn" onclick="openDailyA4Report()">📑 A4</button>
+        <button id="btnAutoRefresh" class="icon-btn" onclick="toggleAutoRefresh()">⏱ 60s</button>
+        <button class="icon-btn" onclick="openSettings()">⚙</button>
+        <button class="icon-btn" onclick="loadGames(currentMode, true)">↻</button>
       </div>
     </div>
     <div class="tabs">
@@ -309,6 +311,12 @@
 
     <!-- 賽程卡片清單 -->
     <section id="listView" class="list-view">
+      <div class="seg-group" style="margin:0 0 8px;">
+        <button class="seg-btn active" data-pfilter="all" onclick="setParlayFilter('all')">全部 2 關內</button>
+        <button class="seg-btn" data-pfilter="single" onclick="setParlayFilter('single')">★ 僅看單場</button>
+        <button class="seg-btn" data-pfilter="parlay2" onclick="setParlayFilter('parlay2')">須過 2 關</button>
+      </div>
+      <div id="sportFilterBar" class="badges" style="margin:0 0 10px;"></div>
       <div id="gamesList" class="loading-box">正在抓取即時比分、盤口與進階數據...</div>
     </section>
 
@@ -316,6 +324,7 @@
     <section id="detailView" class="detail-view">
       <div class="detail-bar">
         <button class="back-btn" onclick="closeDetail()">← 返回賽程列表</button>
+        <button class="mini-btn" onclick="openSingleA4Report()">📄 單場 A4 情報表</button>
         <span id="detailStartTime" style="font-size:11px;color:var(--text-muted)"></span>
       </div>
 
@@ -360,6 +369,30 @@
         <div id="dAdvanced" class="adv-box">正在載入進階攻防數據...</div>
       </div>
 
+      <!-- 數據情報對比面板（球隊 vs 球隊）＋ 歷史過盤與盤口快照 -->
+      <div class="card">
+        <div class="card-title">
+          <span>數據情報對比面板（球隊 vs 球隊）</span>
+          <button class="mini-btn" onclick="openSingleA4Report()">📄 匯出 A4</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th id="intelColAway">客隊</th>
+                <th>客觀數據指標（賽事研究）</th>
+                <th id="intelColHome">主隊</th>
+              </tr>
+            </thead>
+            <tbody id="dIntelBody">
+              <tr><td colspan="3" style="color:var(--text-muted)">載入四要素與近 5/10 場數據中...</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div id="dTrendsBox" class="adv-box" style="margin-top:8px;">正在彙整本機歷史過盤、大小分趨勢與盤口快照...</div>
+        <div id="dTwNewsBox" class="adv-box" style="display:none;margin-top:8px;border:1px solid var(--yellow);background:#1d1a0f;color:var(--white);"></div>
+      </div>
+
       <!-- 傷病情報 -->
       <div class="card">
         <div class="card-title">
@@ -369,18 +402,18 @@
         <div id="dInjList" class="inj-list">無傷病資料。</div>
       </div>
 
-      <!-- 國際莊家即時比價 -->
+      <!-- 盤口對照 -->
       <div class="card">
         <div class="card-title">
-          <span>國際莊家即時盤口與 EV%</span>
+          <span>國際市場盤口與統計 EV% 對照</span>
           <span id="dOddsHint" style="font-size:11px;color:var(--text-muted);font-weight:500;"></span>
         </div>
         <div id="dBookmakers"></div>
       </div>
 
-      <!-- 變數微調與 EV 計算機 -->
+      <!-- 變數微調與統計模型精算機 -->
       <div class="card">
-        <div class="card-title"><span>變數微調與期望值精算機</span></div>
+        <div class="card-title"><span>變數微調與客觀統計模型精算機</span></div>
 
         <div class="toggle-row">
           <label class="check-pill">
@@ -421,42 +454,42 @@
         </div>
 
         <div class="seg-group">
-          <button class="seg-btn active" data-side="auto" onclick="setBetSide('auto')">自動找價值方</button>
-          <button class="seg-btn" data-side="home" onclick="setBetSide('home')">押主隊盤口</button>
-          <button class="seg-btn" data-side="away" onclick="setBetSide('away')">押客隊盤口</button>
+          <button class="seg-btn active" data-side="auto" onclick="setBetSide('auto')">自動檢視偏差方</button>
+          <button class="seg-btn" data-side="home" onclick="setBetSide('home')">檢視主隊盤口</button>
+          <button class="seg-btn" data-side="away" onclick="setBetSide('away')">檢視客隊盤口</button>
         </div>
 
-        <button class="cta-btn" onclick="recalculate(true, true)">即時計算並寫入紀錄</button>
+        <button class="cta-btn" onclick="recalculate(true, true)">即時計算並寫入統計紀錄</button>
         <div id="calcError" class="err-msg"></div>
 
         <!-- 4格高對比指標 -->
         <div class="metrics-grid">
           <div class="metric-box">
-            <div class="m-label">預測分差（主 - 客）</div>
+            <div class="m-label">模型估算分差（主 - 客）</div>
             <div id="mMargin" class="m-val" style="color:var(--yellow)">--</div>
             <div id="mMarginSub" class="m-sub">--</div>
           </div>
           <div class="metric-box">
-            <div class="m-label">盤口價值差（Edge）</div>
+            <div class="m-label">盤口偏差值（Edge）</div>
             <div id="mEdge" class="m-val">--</div>
             <div id="mEdgeSub" class="m-sub">--</div>
           </div>
           <div class="metric-box">
-            <div class="m-label">模型勝率 / 期望值 EV%</div>
+            <div class="m-label">模型統計勝率 / EV%</div>
             <div id="mEv" class="m-val">--</div>
             <div id="mEvSub" class="m-sub">--</div>
           </div>
           <div class="metric-box">
-            <div class="m-label">1/4 凱利建議注碼</div>
+            <div class="m-label">1/4 凱利風險比例（參考）</div>
             <div id="mKelly" class="m-val" style="color:var(--yellow)">--</div>
             <div id="mKellySub" class="m-sub">--</div>
           </div>
         </div>
 
         <div id="resultBanner" class="banner">
-          <div id="bRec" class="banner-main">填入盤口讓分與賠率後點擊即時計算。</div>
-          <div id="bTotal" class="banner-total">大小分模型預測：--</div>
-          <div id="bBreak" class="banner-break">全因子模型拆解：--</div>
+          <div id="bRec" class="banner-main">填入盤口讓分與賠率後點擊即時計算（僅供賽事研究參考）。</div>
+          <div id="bTotal" class="banner-total">大小分統計參考：--</div>
+          <div id="bBreak" class="banner-break">客觀因子拆解：--</div>
         </div>
       </div>
     </section>
@@ -484,6 +517,10 @@
 
   <script>
     let currentMode = "today";
+    let currentDataSource = "tw"; // "tw" | "espn"
+    let currentSportFilter = "all";
+    let currentParlayFilter = "all"; // "all" | "single" | "parlay2"
+    let availableSports = [];
     let gamesData = [];
     let currentGame = null;
     let activeBook = null;
@@ -509,6 +546,7 @@
       const text = document.getElementById("statusText");
       text.textContent = msg;
       const map = {
+        tw_parlay_json: ["台灣運彩 JSON", "demo"],
         espn_live: ["ESPN 即時", "live"],
         sqlite_cache: ["SQLite 快取", "cache"],
         demo: ["模擬模式", "demo"],
@@ -529,15 +567,59 @@
       loadGames(mode, false);
     }
 
+    function toggleDataSource() {
+      currentDataSource = currentDataSource === "tw" ? "espn" : "tw";
+      const btn = document.getElementById("btnSourceToggle");
+      if (btn) {
+        btn.textContent = currentDataSource === "tw" ? "🇹🇼 運彩JSON" : "🌐 ESPN國際盤";
+        btn.classList.toggle("active", currentDataSource === "tw");
+      }
+      closeDetail();
+      loadGames(currentMode, true);
+    }
+
+    function setParlayFilter(pf) {
+      currentParlayFilter = pf;
+      document.querySelectorAll("[data-pfilter]").forEach(b => b.classList.toggle("active", b.dataset.pfilter === pf));
+      renderGamesList();
+    }
+
+    function setSportFilter(sk) {
+      currentSportFilter = sk;
+      renderSportFilterBar();
+      renderGamesList();
+    }
+
+    function renderSportFilterBar() {
+      const bar = document.getElementById("sportFilterBar");
+      if (!bar) return;
+      if (!availableSports || availableSports.length <= 1) {
+        bar.innerHTML = "";
+        return;
+      }
+      const items = [{ key: "all", label: "全部運動", count: gamesData.length }, ...availableSports];
+      bar.innerHTML = items.map(it => {
+        const act = it.key === currentSportFilter;
+        const style = act
+          ? "background:#FACC15;color:#121212;font-weight:900;cursor:pointer;padding:5px 10px;"
+          : "background:#222222;color:#D4D4D8;border:1px solid #363636;cursor:pointer;padding:5px 10px;";
+        return `<span class="badge" style="${style}" onclick="setSportFilter('${it.key}')">${it.label} (${it.count})</span>`;
+      }).join("");
+    }
+
     async function loadGames(mode, force = false) {
-      setStatus("loading", "正在同步最新即時比分、休兵數據與莊家賠率...");
+      setStatus("loading", currentDataSource === "tw" ? "正在載入台灣運彩全運動 2 關內情報 JSON..." : "正在同步 ESPN 國際盤即時比分與賠率...");
       try {
-        const res = await fetch(`/api/games?mode=${encodeURIComponent(mode)}&force=${force ? "1" : "0"}`);
+        const lg = currentDataSource === "tw" ? "tw_all" : "nba";
+        const res = await fetch(`/api/games?mode=${encodeURIComponent(mode)}&league=${encodeURIComponent(lg)}&source=${encodeURIComponent(currentDataSource)}&force=${force ? "1" : "0"}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         gamesData = data.games || [];
+        availableSports = data.available_sports || [];
+        currentSportFilter = "all";
         hasOddsApiKey = !!data.has_odds_api_key;
         setStatus(data.source, data.message);
+        renderSportFilterBar();
         renderGamesList();
 
         // 若正停留在詳情頁，同步更新該場最新比分
@@ -554,12 +636,22 @@
 
     function renderGamesList() {
       const wrap = document.getElementById("gamesList");
-      if (!gamesData.length) {
-        wrap.innerHTML = `<div class="loading-box">此時段暫無排定賽程。<br/>可點上方「明日盤口賽程」或「模擬模式」。</div>`;
+      const filtered = gamesData.filter(g => {
+        const raw = g.raw || {};
+        let canon = String(raw.canonical_sport || g.sport || "nba").toLowerCase();
+        if (canon === "nba") canon = "basketball";
+        if (currentSportFilter !== "all" && canon !== currentSportFilter) return false;
+        const isSingle = !!raw.is_single;
+        if (currentParlayFilter === "single" && !isSingle) return false;
+        if (currentParlayFilter === "parlay2" && isSingle) return false;
+        return true;
+      });
+      if (!filtered.length) {
+        wrap.innerHTML = `<div class="loading-box">目前無符合篩選條件之賽事。<br/>可切換上方「全部 2 關內」或「模擬模式」。</div>`;
         return;
       }
 
-      wrap.innerHTML = gamesData.map(g => {
+      wrap.innerHTML = filtered.map(g => {
         const raw = g.raw || {};
         const state = raw.game_state || "pre";
         const hasScore = (state === "in" || state === "post") && raw.away_score !== null && raw.home_score !== null;
@@ -568,16 +660,30 @@
         const timeShort = (g.start_time_tw || "").replace(" (台灣時間)", "");
 
         const badges = [];
+        if (raw.is_tw_lottery || raw.tw_lottery_code) {
+          const isSingle = !!raw.is_single;
+          const legs = raw.parlay_min_legs || (isSingle ? 1 : 2);
+          badges.push(isSingle
+            ? `<span class="badge" style="background:#22C55E;color:#121212;font-weight:900;">[★ 單場]</span>`
+            : `<span class="badge yellow" style="background:#FACC15;color:#121212;font-weight:900;">[過${legs}關]</span>`);
+          if (raw.tw_lottery_code) badges.push(`<span class="badge" style="background:#121212;color:#FACC15;border:1px solid #FACC15;">編號 ${raw.tw_lottery_code}</span>`);
+          if (g.league_name) badges.push(`<span class="badge">${g.league_name}</span>`);
+        }
         if (g.odds_details) badges.push(`<span class="badge yellow">${g.odds_details}</span>`);
-        if (g.away_b2b) badges.push(`<span class="badge red">${raw.away_short || "客"} B2B</span>`);
-        if (g.home_b2b) badges.push(`<span class="badge red">${raw.home_short || "主"} B2B</span>`);
+        if (g.away_b2b) badges.push(`<span class="badge yellow" style="background:#FACC15;color:#121212;font-weight:900;">${raw.away_short || "客"} B2B</span>`);
+        if (g.home_b2b) badges.push(`<span class="badge yellow" style="background:#FACC15;color:#121212;font-weight:900;">${raw.home_short || "主"} B2B</span>`);
+        if (raw.away_games_7d >= 4) badges.push(`<span class="badge" style="background:#FFFFFF;color:#121212;font-weight:800;">${raw.away_short || "客"}7天${raw.away_games_7d}戰</span>`);
+        if (raw.home_games_7d >= 4) badges.push(`<span class="badge" style="background:#FFFFFF;color:#121212;font-weight:800;">${raw.home_short || "主"}7天${raw.home_games_7d}戰</span>`);
+        if (raw.away_rest_days !== undefined && raw.home_rest_days !== undefined) {
+          badges.push(`<span class="badge" style="background:#121212;color:#FFFFFF;border:1px solid #444;">休 ${raw.away_rest_days}/${raw.home_rest_days}天</span>`);
+        }
         if (g.home_abbr === "DEN") badges.push(`<span class="badge yellow">丹佛高海拔</span>`);
 
         const topEval = (g.bookmaker_evals || [])[0];
-        let evBadge = `<span class="badge">點入分析 →</span>`;
+        let evBadge = `<span class="badge">查看情報 →</span>`;
         if (topEval && topEval.ev_percent !== null && topEval.ev_percent !== undefined) {
           const cls = topEval.ev_percent > 0 ? "green" : "red";
-          evBadge = `<span class="badge ${cls}">最佳 EV ${topEval.ev_percent > 0 ? "+" : ""}${topEval.ev_percent.toFixed(1)}%</span>`;
+          evBadge = `<span class="badge ${cls}">統計 EV ${topEval.ev_percent > 0 ? "+" : ""}${topEval.ev_percent.toFixed(1)}%</span>`;
         }
 
         return `
@@ -662,13 +768,21 @@
 
       // 影響因子標籤
       const bArr = [];
+      if (raw.is_tw_lottery || raw.tw_lottery_code) {
+        const code = raw.tw_lottery_code ? `運彩編號 ${raw.tw_lottery_code}` : "台灣運彩";
+        const legs = raw.parlay_min_legs || 2;
+        bArr.push(`<span class="badge yellow" style="background:#FACC15;color:#121212;font-weight:900;">[${code}｜過${legs}關]</span>`);
+      }
       if (g.home_b2b) bArr.push(`<span class="badge red">主隊 ${raw.home_short} B2B (-1.5)</span>`);
       if (g.away_b2b) bArr.push(`<span class="badge red">客隊 ${raw.away_short} B2B (-2.5)</span>`);
       if (raw.home_3in4) bArr.push(`<span class="badge yellow">${raw.home_short} 4天3戰 (-1.0)</span>`);
       if (raw.away_3in4) bArr.push(`<span class="badge yellow">${raw.away_short} 4天3戰 (-1.0)</span>`);
       if (g.home_abbr === "DEN") bArr.push(`<span class="badge yellow">丹佛高海拔 (+0.8)</span>`);
       if (raw.home_rest_days !== undefined && raw.away_rest_days !== undefined) {
-        bArr.push(`<span class="badge">休兵：主${raw.home_rest_days}天 / 客${raw.away_rest_days}天</span>`);
+        bArr.push(`<span class="badge">休兵：客${raw.away_rest_days}天 / 主${raw.home_rest_days}天</span>`);
+      }
+      if (raw.home_games_7d !== undefined && raw.away_games_7d !== undefined) {
+        bArr.push(`<span class="badge yellow">近7天賽程：客${raw.away_games_7d}場 / 主${raw.home_games_7d}場</span>`);
       }
       if (raw.open_spread !== null && raw.open_spread !== undefined && g.ref_spread !== null && raw.open_spread !== g.ref_spread) {
         bArr.push(`<span class="badge blue">盤口異動 ${fmtNum(raw.open_spread, true)} → ${fmtNum(g.ref_spread, true)}</span>`);
@@ -706,6 +820,30 @@
         ? inj.slice(0, 18).map(it => `• [${it.team || it.abbr}] <b>${it.player}</b>${it.position ? "(" + it.position + ")" : ""} - ${it.status}`).join("<br/>")
         : "目前雙方無回報傷病名單。";
 
+      // 台灣運彩過關提醒、外部情報摘要與 key_metrics 補充情報
+      const newsBox = document.getElementById("dTwNewsBox");
+      if (newsBox) {
+        const isTw = !!(raw.is_tw_lottery || raw.tw_lottery_code);
+        const newsTxt = String(raw.news_summary || "").trim();
+        const km = raw.key_metrics || {};
+        const kmParts = Object.entries(km).filter(([, v]) => v !== null && v !== undefined && v !== "").map(([k, v]) => `${k}：${v}`);
+        if (isTw || newsTxt || kmParts.length) {
+          const isSingle = !!raw.is_single;
+          const legs = raw.parlay_min_legs || (isSingle ? 1 : 2);
+          const parlayHint = isTw
+            ? (isSingle
+              ? `<div style="color:var(--green);font-weight:800;margin-bottom:4px;">★ 本場為台灣運彩【單場】標的（編號 ${raw.tw_lottery_code || "--"}），可獨立評估分析。</div>`
+              : `<div style="color:var(--yellow);font-weight:800;margin-bottom:4px;">★ 本場為台灣運彩【過 ${legs} 關】標的（編號 ${raw.tw_lottery_code || "--"}），需搭配另一場高可信度標的組成 ${legs} 串 1。</div>`)
+            : "";
+          const newsHtml = newsTxt ? `<div style="margin-bottom:4px;"><b>📰 外部情報摘要：</b>${newsTxt}</div>` : "";
+          const kmHtml = kmParts.length ? `<div style="color:var(--text-sec);"><b>📌 補充情報指標：</b>${kmParts.join(" ｜ ")}</div>` : "";
+          newsBox.innerHTML = parlayHint + newsHtml + kmHtml;
+          newsBox.style.display = "block";
+        } else {
+          newsBox.style.display = "none";
+        }
+      }
+
       // 進階攻防數據（背景非同步載入）
       loadGameDetailStats(g);
 
@@ -736,13 +874,67 @@
       }
     }
 
+    function openSingleA4Report() {
+      if (!currentGame) return;
+      window.open(`/api/report/game/${encodeURIComponent(currentGame.game_id)}`, "_blank");
+    }
+
+    function openDailyA4Report() {
+      window.open(`/api/report/daily?mode=${encodeURIComponent(currentMode)}&league=nba`, "_blank");
+    }
+
+    function _fmtIntel(v, suffix = "", fb = "待串接") {
+      if (v === null || v === undefined || v === "" || Number.isNaN(Number(v))) return fb;
+      return `${Number(v).toFixed(1)}${suffix}`;
+    }
+
+    function renderIntelAndTrends(g, d) {
+      const raw = g.raw || {};
+      const aShort = raw.away_short || g.away_abbr || "客隊";
+      const hShort = raw.home_short || g.home_abbr || "主隊";
+      document.getElementById("intelColAway").textContent = `客：${aShort}`;
+      document.getElementById("intelColHome").textContent = `主：${hShort}`;
+
+      const intel = (d && d.intel) || {};
+      const aIn = intel.away || {};
+      const hIn = intel.home || {};
+      const aDrtg = (raw.away_opp_ppg && aIn.pace_est) ? ((raw.away_opp_ppg / aIn.pace_est) * 100) : null;
+      const hDrtg = (raw.home_opp_ppg && hIn.pace_est) ? ((raw.home_opp_ppg / hIn.pace_est) * 100) : null;
+
+      const rows = [
+        ["整季得分 / 失分", `${_fmtIntel(raw.away_ppg)} / ${_fmtIntel(raw.away_opp_ppg)}`, `${_fmtIntel(raw.home_ppg)} / ${_fmtIntel(raw.home_opp_ppg)}`],
+        ["近 5 場得失分 (總)", `${_fmtIntel(aIn.l5_ppg)} / ${_fmtIntel(aIn.l5_opp_ppg)} (${_fmtIntel(aIn.l5_total)})`, `${_fmtIntel(hIn.l5_ppg)} / ${_fmtIntel(hIn.l5_opp_ppg)} (${_fmtIntel(hIn.l5_total)})`],
+        ["近 10 場得失分 (總)", `${_fmtIntel(aIn.l10_ppg)} / ${_fmtIntel(aIn.l10_opp_ppg)} (${_fmtIntel(aIn.l10_total)})`, `${_fmtIntel(hIn.l10_ppg)} / ${_fmtIntel(hIn.l10_opp_ppg)} (${_fmtIntel(hIn.l10_total)})`],
+        ["Pace / ORtg・DRtg", `${_fmtIntel(aIn.pace_est)} ｜ ${_fmtIntel(aIn.ortg_est)}/${_fmtIntel(aDrtg)}`, `${_fmtIntel(hIn.pace_est)} ｜ ${_fmtIntel(hIn.ortg_est)}/${_fmtIntel(hDrtg)}`],
+        ["四要素 eFG% / TOV%", `${_fmtIntel(aIn.efg_pct, "%")} / ${_fmtIntel(aIn.tov_pct, "%")}`, `${_fmtIntel(hIn.efg_pct, "%")} / ${_fmtIntel(hIn.tov_pct, "%")}`],
+        ["四要素 ORB% / FTr", `${_fmtIntel(aIn.orb_pct, "%")} / ${_fmtIntel(aIn.ftr, "%")}`, `${_fmtIntel(hIn.orb_pct, "%")} / ${_fmtIntel(hIn.ftr, "%")}`],
+        ["FG% / 3P% / FT%", `${_fmtIntel(aIn.fg_pct, "%")} / ${_fmtIntel(aIn.three_pct, "%")} / ${_fmtIntel(aIn.ft_pct, "%")}`, `${_fmtIntel(hIn.fg_pct, "%")} / ${_fmtIntel(hIn.three_pct, "%")} / ${_fmtIntel(hIn.ft_pct, "%")}`],
+      ];
+      document.getElementById("dIntelBody").innerHTML = rows
+        .map(([lbl, av, hv]) => `<tr><td>${av}</td><td style="color:var(--yellow);font-weight:700">${lbl}</td><td>${hv}</td></tr>`)
+        .join("");
+
+      const fmtTr = (tr, name) => {
+        if (!tr || !tr.sample_size) return `• ${name}：本機尚無完賽歷史快照（每日更新後將自動統計）`;
+        const ats = `${tr.ats_wins}過-${tr.ats_losses}未${tr.ats_pushes ? "-" + tr.ats_pushes + "走" : ""}`;
+        const ou = `${tr.ou_overs}大-${tr.ou_unders}小${tr.ou_pushes ? "-" + tr.ou_pushes + "走" : ""}`;
+        return `• <b>${name}</b>（近 ${tr.sample_size} 場）：得 ${tr.avg_pts_for} / 失 ${tr.avg_pts_against} / 總 ${tr.avg_total} ｜ 讓分過盤 ${ats} ｜ 大小分 ${ou}`;
+      };
+      const snaps = (d && d.odds_snapshots) || [];
+      const snapLine = snaps.length
+        ? `• <b>盤口快照（${snaps.length} 筆）</b>：` + snaps.slice(-4).map(s => `${String(s.captured_at || "").slice(5, 16)} (讓${fmtNum(s.home_spread, true)}/總${fmtNum(s.over_under)})`).join(" → ")
+        : "• 本場盤口快照：每次即時更新時自動記錄至 SQLite。";
+      document.getElementById("dTrendsBox").innerHTML = `${fmtTr(d && d.away_trends, "客隊 " + aShort)}<br/>${fmtTr(d && d.home_trends, "主隊 " + hShort)}<br/>${snapLine}`;
+    }
+
     async function loadGameDetailStats(g) {
       const box = document.getElementById("dAdvanced");
-      box.textContent = "正在載入進階攻防數據（投籃% / 三分% / 籃板 / 助攻 / 失誤 / BPI 勝率）...";
+      box.textContent = "正在載入兩隊賽季四要素、近 5/10 場得失分與歷史趨勢...";
       try {
         const res = await fetch(`/api/game/${encodeURIComponent(g.game_id)}/detail`);
         const d = await res.json();
         if (!currentGame || currentGame.game_id !== g.game_id) return;
+        renderIntelAndTrends(g, d);
         if (d.demo_summary) {
           box.textContent = `進階攻防（模擬）：${d.demo_summary} ｜ ESPN BPI 主隊勝率 ${d.bpi_home_win_prob}%`;
           return;
@@ -918,12 +1110,12 @@
       const kEl = document.getElementById("mKelly");
       kEl.textContent = `${r.kelly_fraction_pct.toFixed(2)}%`;
       kEl.style.color = r.kelly_fraction_pct > 0 ? "var(--yellow)" : "var(--red)";
-      document.getElementById("mKellySub").textContent = r.kelly_fraction_pct > 0 ? "1/4 保守凱利資金比例" : "EV ≤ 0，建議觀望";
+      document.getElementById("mKellySub").textContent = r.kelly_fraction_pct > 0 ? "1/4 凱利風險模型比例（研究參考）" : "EV ≤ 0，無正向統計偏差";
 
       const banner = document.getElementById("resultBanner");
       banner.className = "banner " + (r.signal_level || "neutral");
       const recEl = document.getElementById("bRec");
-      recEl.textContent = `結論：${r.recommendation} → ${r.evaluated_side_label}（${r.odds_source} ${Number(r.decimal_odds).toFixed(2)}）`;
+      recEl.textContent = `統計指標：${r.recommendation} → ${r.evaluated_side_label}（參考 ${r.odds_source} ${Number(r.decimal_odds).toFixed(2)}）`;
       recEl.style.color = r.signal_level === "positive" ? "var(--green)" : (r.signal_level === "warning" ? "var(--yellow)" : "var(--red)");
 
       const totEl = document.getElementById("bTotal");

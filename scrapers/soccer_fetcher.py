@@ -25,6 +25,7 @@ from scrapers.odds_fetcher import (
     merge_bookmakers,
     parse_espn_bookmaker_odds,
 )
+from scrapers.tw_json_loader import load_tw_parlay_games
 
 logger = logging.getLogger(__name__)
 TW_TZ = timezone(timedelta(hours=config.TAIWAN_UTC_OFFSET_HOURS))
@@ -48,8 +49,9 @@ class SoccerFetcher:
         league: str = "soccer_all",
         upcoming: bool = False,
         use_demo: bool = False,
+        prefer_tw_json: bool = True,
     ) -> FetchResult:
-        """抓取單一或全部四大聯賽賽程與盤口，保證不拋出未處理例外。"""
+        """抓取單一或全部四大聯賽賽程與盤口（預設優先讀取台灣運彩過 2 關 JSON，異常或過期自動降級 ESPN）。"""
         now_tw = datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
         if use_demo:
@@ -62,6 +64,26 @@ class SoccerFetcher:
                 message=f"已載入足球四大聯賽模擬資料（共 {len(demo)} 場，含英超/西甲/德甲/義甲）",
                 updated_at=now_tw,
             )
+
+        if prefer_tw_json and not upcoming:
+            tw_games, tw_updated, skip_reason = load_tw_parlay_games(
+                sport="soccer",
+                league_slug=None if league == "soccer_all" else league,
+            )
+            if tw_games and skip_reason is None:
+                self.db.save_games(tw_games, is_demo=False)
+                self.db.save_odds_snapshots(tw_games, is_demo=False)
+                settled = self.db.settle_logs_from_games(tw_games)
+                settled_tag = f" ｜ 自動對獎 {settled} 筆" if settled > 0 else ""
+                upd_short = tw_updated[:16] if tw_updated else now_tw[:16]
+                return FetchResult(
+                    games=tw_games,
+                    source="tw_parlay_json",
+                    message=f"已載入台灣運彩過 2 關賽事共 {len(tw_games)} 場（情報更新時間：{upd_short}）{settled_tag}",
+                    updated_at=tw_updated or now_tw,
+                )
+            if skip_reason:
+                logger.info("足球台灣運彩 JSON 未啟用（%s），自動降級使用 ESPN 國際盤抓取。", skip_reason)
 
         target_slugs = (
             list(config.SOCCER_LEAGUE_ORDER)
@@ -110,6 +132,7 @@ class SoccerFetcher:
 
             if all_games:
                 self.db.save_games(all_games, is_demo=False)
+                self.db.save_odds_snapshots(all_games, is_demo=False)
                 settled = self.db.settle_logs_from_games(all_games)
                 live_cnt = sum(1 for g in all_games if (g.get("raw") or {}).get("game_state") == "in")
                 final_cnt = sum(1 for g in all_games if (g.get("raw") or {}).get("game_state") == "post")
