@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -35,6 +35,10 @@ from engine.predictor import (  # noqa: E402
     evaluate_bookmakers,
     evaluate_from_game_dict,
     format_betting_copy_text,
+)
+from engine.report_exporter import (  # noqa: E402
+    build_daily_slate_a4_html,
+    build_single_game_a4_html,
 )
 from scrapers.nba_fetcher import NBAFetcher  # noqa: E402
 from scrapers.soccer_fetcher import SoccerFetcher  # noqa: E402
@@ -125,11 +129,14 @@ def health_check() -> dict[str, Any]:
 @app.get("/api/games")
 def get_games(
     mode: str = Query(default="today", pattern="^(today|tomorrow|demo)$"),
-    league: str = Query(default="nba", pattern="^(nba|soccer_all|eng\\.1|esp\\.1|ger\\.1|ita\\.1)$"),
+    league: str = Query(default="tw_all", max_length=32),
+    source: str = Query(default="tw", pattern="^(tw|espn)$"),
+    parlay: str = Query(default="all", pattern="^(all|single|parlay2)$"),
     force: bool = Query(default=False),
 ) -> dict[str, Any]:
-    """取得 NBA 或足球四大聯賽即時比分、預告盤口或 Demo 測試資料，並附上莊家 EV 排行。"""
-    cache_key = f"{league}:{mode}"
+    """取得台灣運彩全運動（2 關內含單場）或 ESPN 賽程與盤口，並附上模型 EV 排行。"""
+    league_clean = (league or "tw_all").strip().lower()
+    cache_key = f"{league_clean}:{mode}:{source}:{parlay}"
     now_mono = time.monotonic()
     if not force and cache_key in _SLATE_CACHE:
         cached_at, payload = _SLATE_CACHE[cache_key]
@@ -137,18 +144,29 @@ def get_games(
             return payload
 
     use_demo = mode == "demo"
-    if league == "nba":
+    prefer_tw = source == "tw"
+    if league_clean == "tw_all" and not use_demo and prefer_tw:
+        result = fetcher.fetch_tw_all_games(sport="all", parlay_filter=parlay)
+    elif league_clean in ("tw_all", "nba", "basketball"):
         date_yyyymmdd: str | None = None
         if mode == "tomorrow":
             now_tw = datetime.now(TW_TZ)
             date_yyyymmdd = (now_tw - timedelta(hours=12)).strftime("%Y%m%d")
-        result = fetcher.fetch_games(date_yyyymmdd=date_yyyymmdd, use_demo=use_demo)
-    else:
+        result = fetcher.fetch_games(
+            date_yyyymmdd=date_yyyymmdd,
+            use_demo=use_demo,
+            prefer_tw_json=prefer_tw,
+        )
+    elif league_clean in ("soccer_all", "soccer", "eng.1", "esp.1", "ger.1", "ita.1"):
         result = soccer_fetcher.fetch_games(
-            league=league,
+            league="soccer_all" if league_clean == "soccer" else league_clean,
             upcoming=(mode == "tomorrow"),
             use_demo=use_demo,
+            prefer_tw_json=prefer_tw,
         )
+    else:
+        # 任意其他球種（baseball / hockey / tennis / badminton / volleyball / esports 等）
+        result = fetcher.fetch_tw_all_games(sport=league_clean, parlay_filter=parlay)
 
     enriched_games: list[dict[str, Any]] = []
     for g in result.games:
@@ -201,13 +219,26 @@ def get_games(
             }
         )
 
+    sport_counts: dict[str, int] = {}
+    for g in enriched_games:
+        raw = g.get("raw") or {}
+        canon = str(raw.get("canonical_sport") or g.get("sport") or "nba").lower()
+        if canon == "nba":
+            canon = "basketball"
+        sport_counts[canon] = sport_counts.get(canon, 0) + 1
+    available_sports = [
+        {"key": k, "label": config.translate_sport_name(k), "count": v}
+        for k, v in sport_counts.items()
+    ]
+
     payload = {
         "mode": mode,
-        "league": league,
+        "league": league_clean,
         "source": result.source,
         "message": result.message,
         "updated_at": result.updated_at,
         "has_odds_api_key": bool(db.get_setting("the_odds_api_key", "").strip()),
+        "available_sports": available_sports,
         "games": enriched_games,
     }
     _SLATE_CACHE[cache_key] = (now_mono, payload)
@@ -220,13 +251,34 @@ def get_game_detail(
     sport: str = Query(default="nba"),
     league_slug: str = Query(default="nba"),
 ) -> dict[str, Any]:
-    """取得單場進階攻防數據（支援 NBA 與足球四大聯賽）。"""
-    if game_id.startswith("DEMO_"):
+    """取得單場進階攻防數據、兩隊四要素與近 5/10 場情報、歷史過盤趨勢與盤口快照。"""
+    game = _GAME_INDEX.get(game_id)
+    raw = (game.get("raw") or {}) if game else {}
+    h_abbr = str(game.get("home_abbr", "")) if game else ""
+    a_abbr = str(game.get("away_abbr", "")) if game else ""
+    home_trends = db.get_team_recent_trends(h_abbr, sport=sport, limit=10) if h_abbr else {}
+    away_trends = db.get_team_recent_trends(a_abbr, sport=sport, limit=10) if a_abbr else {}
+    snapshots = db.get_game_odds_snapshots(game_id, limit=12)
+
+    if game_id.startswith("TW_"):
         return {
             "game_id": game_id,
             "team_stats": {},
-            "bpi_home_win_prob": 61.5 if sport == "nba" else None,
-            "season_series": "模擬對戰 1-0",
+            "intel": {"home": {}, "away": {}},
+            "news_summary": raw.get("news_summary", ""),
+            "home_trends": home_trends,
+            "away_trends": away_trends,
+            "odds_snapshots": snapshots,
+        }
+
+    if game_id.startswith("DEMO_"):
+        demo_d = fetcher.get_demo_detail(game_id) if sport == "nba" else {}
+        return {
+            "game_id": game_id,
+            **demo_d,
+            "home_trends": home_trends,
+            "away_trends": away_trends,
+            "odds_snapshots": snapshots,
             "demo_summary": (
                 "控球率 56% vs 44% ｜ 射門 15 vs 10 ｜ 射正 6 vs 4 ｜ 角球 7 vs 4"
                 if sport == "soccer"
@@ -238,15 +290,85 @@ def get_game_detail(
     if game_id in _DETAIL_CACHE:
         cached_at, detail = _DETAIL_CACHE[game_id]
         if now_mono - cached_at < DETAIL_TTL_SECONDS:
-            return {"game_id": game_id, **detail}
+            return {
+                "game_id": game_id,
+                **detail,
+                "home_trends": home_trends,
+                "away_trends": away_trends,
+                "odds_snapshots": snapshots,
+            }
 
     if sport == "soccer":
         detail = soccer_fetcher.fetch_game_detail(game_id, league_slug)
     else:
-        detail = fetcher.fetch_game_detail(game_id)
+        detail = fetcher.fetch_game_detail(
+            game_id,
+            home_team_id=str(raw.get("home_team_id") or ""),
+            away_team_id=str(raw.get("away_team_id") or ""),
+            home_abbr=h_abbr,
+            away_abbr=a_abbr,
+        )
     if detail:
         _DETAIL_CACHE[game_id] = (now_mono, detail)
-    return {"game_id": game_id, **detail}
+    return {
+        "game_id": game_id,
+        **detail,
+        "home_trends": home_trends,
+        "away_trends": away_trends,
+        "odds_snapshots": snapshots,
+    }
+
+
+@app.get("/api/report/game/{game_id}", response_class=HTMLResponse)
+def get_single_game_a4_report(game_id: str) -> HTMLResponse:
+    """一鍵輸出單場 A4 單頁賽前客觀數據情報表 HTML（瀏覽器直接列印／存 PDF）。"""
+    game = _GAME_INDEX.get(game_id)
+    if game is None:
+        for item in db.load_games(include_demo=True):
+            if str(item.get("game_id", "")) == game_id:
+                game = item
+                _GAME_INDEX[game_id] = item
+                break
+    if game is None:
+        raise HTTPException(status_code=404, detail="找不到該場賽事資料，請先重新整理賽程。")
+
+    raw = game.get("raw") or {}
+    sport = str(game.get("sport") or raw.get("sport") or "nba").lower()
+    detail = _DETAIL_CACHE.get(game_id, (0.0, {}))[1]
+    if not detail and sport == "nba":
+        detail = fetcher.get_demo_detail(game_id) if game_id.startswith("DEMO_") else fetcher.fetch_game_detail(
+            game_id,
+            home_team_id=str(raw.get("home_team_id") or ""),
+            away_team_id=str(raw.get("away_team_id") or ""),
+            home_abbr=str(game.get("home_abbr") or ""),
+            away_abbr=str(game.get("away_abbr") or ""),
+        )
+    home_trends = db.get_team_recent_trends(str(game.get("home_abbr", "")), sport=sport, limit=10)
+    away_trends = db.get_team_recent_trends(str(game.get("away_abbr", "")), sport=sport, limit=10)
+    snapshots = db.get_game_odds_snapshots(game_id, limit=12)
+
+    html = build_single_game_a4_html(
+        game,
+        detail=detail,
+        home_trends=home_trends,
+        away_trends=away_trends,
+        snapshots=snapshots,
+    )
+    return HTMLResponse(content=html)
+
+
+@app.get("/api/report/daily", response_class=HTMLResponse)
+def get_daily_a4_report(
+    mode: str = Query(default="today", pattern="^(today|tomorrow|demo)$"),
+    league: str = Query(default="tw_all", max_length=32),
+) -> HTMLResponse:
+    """一鍵輸出當日重點賽事 A4 總覽 HTML 情報表。"""
+    payload = get_games(mode=mode, league=league, force=False)
+    games = payload.get("games") or []
+    title = "台灣運彩全運動當日賽事客觀數據情報總覽" if league == "tw_all" else (
+        "NBA 當日重點賽事客觀數據情報總覽" if league in ("nba", "basketball") else "當日重點賽事客觀數據情報總覽"
+    )
+    return HTMLResponse(content=build_daily_slate_a4_html(games, title=title))
 
 
 @app.post("/api/calculate")

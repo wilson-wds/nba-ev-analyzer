@@ -190,7 +190,7 @@ class LicenseActivationWindow(ctk.CTk):
 
 
 class LicenseInfoDialog(ctk.CTkToplevel):
-    """主畫面內開啟的授權狀態檢視與續約更換憑證視窗。"""
+    """主畫面內隨時可呼出的「開通完整版 / 輸入授權碼」彈窗。"""
 
     def __init__(
         self,
@@ -199,6 +199,7 @@ class LicenseInfoDialog(ctk.CTkToplevel):
         db: DatabaseManager,
         current_status: LicenseStatus,
         on_updated: Callable[[LicenseStatus], None],
+        prompt_reason: str = "",
     ) -> None:
         super().__init__(parent)
         c = config.COLORS
@@ -206,8 +207,9 @@ class LicenseInfoDialog(ctk.CTkToplevel):
         self.current_status = current_status
         self.on_updated = on_updated
 
-        self.title("授權狀態與續約管理")
-        self.geometry("560x420")
+        is_pro = bool(current_status.valid)
+        self.title("授權狀態與續約管理" if is_pro else "開通完整版 — 輸入授權碼解鎖")
+        self.geometry("580x540")
         self.resizable(False, False)
         self.configure(fg_color=c["bg_main"])
         self.transient(parent)
@@ -215,21 +217,55 @@ class LicenseInfoDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             self,
-            text="一機一碼授權狀態與續約",
+            text="已開通完整版 — 授權狀態與續約" if is_pro else "🔒 開通完整版（輸入授權碼立即解鎖）",
             font=ctk.CTkFont(family=FONT_FAMILY, size=17, weight="bold"),
-            text_color=c["accent_yellow"],
-        ).pack(anchor="w", padx=20, pady=(16, 8))
+            text_color=c["positive_green"] if is_pro else c["accent_yellow"],
+        ).pack(anchor="w", padx=20, pady=(16, 4))
+
+        sub_msg = prompt_reason or (
+            "目前為完整版授權，所有進階數據與功能皆已解鎖。"
+            if is_pro
+            else "體驗模式可免費瀏覽當日賽程與 1 場完整示範；輸入開通碼即可立即解鎖全場次進階分析！"
+        )
+        ctk.CTkLabel(
+            self,
+            text=sub_msg,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+            text_color=c["text_secondary"],
+            wraplength=535,
+            justify="left",
+            anchor="w",
+        ).pack(anchor="w", padx=20, pady=(0, 10))
+
+        # 完整版解鎖功能說明卡片
+        if not is_pro:
+            perk_card = ctk.CTkFrame(self, fg_color="#1B1910", corner_radius=8, border_width=1, border_color=c["accent_yellow"])
+            perk_card.pack(fill="x", padx=20, pady=(0, 10))
+            ctk.CTkLabel(
+                perk_card,
+                text=(
+                    "★ 完整版解鎖內容：\n"
+                    "• 當日 NBA ＋ 歐洲足球四大聯賽全場次模型分差、勝率與統計 EV%\n"
+                    "• 球隊 vs 球隊四要素（eFG% / TOV% / ORB% / FTr）、近 5/10 場效率與傷兵權重\n"
+                    "• 多莊家盤口對照、歷史過盤／大小分趨勢追蹤與一鍵匯出 A4 單頁情報表"
+                ),
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11),
+                text_color=c["text_primary"],
+                justify="left",
+                anchor="w",
+            ).pack(fill="x", padx=12, pady=8)
 
         info_card = ctk.CTkFrame(self, fg_color=c["bg_card"], corner_radius=8, border_width=1, border_color=c["border"])
-        info_card.pack(fill="x", padx=20, pady=(0, 12))
+        info_card.pack(fill="x", padx=20, pady=(0, 10))
 
-        note_line = f"買家備註：{current_status.note}\n" if current_status.note else ""
+        note_line = f"授權備註：{current_status.note}\n" if current_status.note else ""
+        status_label = current_status.summary_badge() if is_pro else "體驗模式（尚未開通）"
         info_text = (
             f"本機裝置識別碼：{current_status.machine_code}\n"
-            f"目前授權狀態：{current_status.summary_badge()}（{current_status.time_source or '已驗證'}）\n"
-            f"有效期限：{current_status.expires_at_tw or '--'}\n"
-            f"{note_line}".strip()
-        )
+            f"目前狀態：{status_label}" + (f"（{current_status.time_source}）" if current_status.time_source else "") + "\n"
+            + (f"有效期限：{current_status.expires_at_tw or '--'}\n" if is_pro else "聯絡作者取得開通碼：請複製上方裝置識別碼私訊作者（Threads / LINE）開通。\n")
+            + note_line
+        ).strip()
         ctk.CTkLabel(
             info_card,
             text=info_text,
@@ -237,11 +273,11 @@ class LicenseInfoDialog(ctk.CTkToplevel):
             text_color=c["text_primary"],
             justify="left",
             anchor="w",
-        ).pack(fill="x", padx=14, pady=10)
+        ).pack(fill="x", padx=14, pady=(10, 6))
 
         ctk.CTkButton(
             info_card,
-            text="複製本機裝置碼（續約時提供給賣家）",
+            text="一鍵複製本機裝置碼（提供給作者開通）",
             font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
             fg_color=c["button_secondary"],
             hover_color=c["button_secondary_hover"],
@@ -252,14 +288,14 @@ class LicenseInfoDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             self,
-            text="更換／輸入續約新憑證（NBA1.開頭）：",
+            text="輸入授權碼 / 開通碼（NBA1.開頭）：",
             font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
             text_color=c["text_secondary"],
         ).pack(anchor="w", padx=20, pady=(0, 4))
 
         self.txt_new = ctk.CTkTextbox(
             self,
-            height=74,
+            height=68,
             fg_color=c["bg_input"],
             text_color=c["text_primary"],
             border_width=1,
@@ -267,7 +303,7 @@ class LicenseInfoDialog(ctk.CTkToplevel):
             font=ctk.CTkFont(family="Consolas", size=11),
             wrap="char",
         )
-        self.txt_new.pack(fill="x", padx=20, pady=(0, 8))
+        self.txt_new.pack(fill="x", padx=20, pady=(0, 6))
 
         self.lbl_feedback = ctk.CTkLabel(
             self,
@@ -276,13 +312,13 @@ class LicenseInfoDialog(ctk.CTkToplevel):
             text_color=c["text_secondary"],
             anchor="w",
         )
-        self.lbl_feedback.pack(fill="x", padx=20, pady=(0, 10))
+        self.lbl_feedback.pack(fill="x", padx=20, pady=(0, 8))
 
         btn_row = ctk.CTkFrame(self, fg_color="transparent")
         btn_row.pack(fill="x", padx=20)
         ctk.CTkButton(
             btn_row,
-            text="驗證並更新授權",
+            text="驗證開通" if not is_pro else "驗證並更新授權",
             font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"),
             fg_color=c["accent_yellow"],
             hover_color=c["accent_yellow_hover"],
@@ -292,7 +328,7 @@ class LicenseInfoDialog(ctk.CTkToplevel):
 
         ctk.CTkButton(
             btn_row,
-            text="關閉",
+            text="稍後再說" if not is_pro else "關閉",
             font=ctk.CTkFont(family=FONT_FAMILY, size=13),
             fg_color=c["button_secondary"],
             hover_color=c["button_secondary_hover"],
